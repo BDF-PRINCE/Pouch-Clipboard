@@ -3,15 +3,21 @@
 //! * `~/.local/share/pouch/`  history, images, the encrypted secret vault
 //! * `~/.config/pouch/`       settings and custom backgrounds
 //! * `$XDG_RUNTIME_DIR/`      the IPC socket, pid file and blur snapshot
+//!
+//! On Windows: `%APPDATA%\\pouch` for data and settings, `%TEMP%\\pouch` for
+//! runtime files.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 fn ensure(dir: PathBuf) -> PathBuf {
     if !dir.exists() {
         let _ = fs::create_dir_all(&dir);
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
     }
     dir
 }
@@ -21,6 +27,13 @@ pub fn data_dir() -> PathBuf {
     ensure(base.join("pouch"))
 }
 
+#[cfg(windows)]
+pub fn config_dir() -> PathBuf {
+    // %APPDATA%\pouch holds everything; settings live next to the data.
+    ensure(data_dir().join("config"))
+}
+
+#[cfg(unix)]
 pub fn config_dir() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| home().join(".config"));
     ensure(base.join("pouch"))
@@ -64,7 +77,11 @@ pub fn settings_file() -> PathBuf {
     config_dir().join("settings.json")
 }
 pub fn socket_path() -> PathBuf {
-    runtime_dir().join("pouch.sock")
+    if cfg!(windows) {
+        runtime_dir().join("pouch.port")
+    } else {
+        runtime_dir().join("pouch.sock")
+    }
 }
 pub fn popup_pid_file() -> PathBuf {
     runtime_dir().join("popup.pid")

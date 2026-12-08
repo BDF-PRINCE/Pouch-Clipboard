@@ -110,7 +110,8 @@ pub fn with_alpha(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
-const SANS: [&str; 6] = [
+const SANS: &[&str] = &[
+    r"C:\Windows\Fonts\segoeui.ttf",
     "/usr/share/fonts/TTF/SegoeUI-VF.ttf",
     "/usr/share/fonts/TTF/segoeui.ttf",
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
@@ -118,13 +119,16 @@ const SANS: [&str; 6] = [
     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
     "/usr/share/fonts/cantarell/Cantarell-VF.otf",
 ];
-const SANS_MEDIUM: [&str; 4] = [
+const SANS_MEDIUM: &[&str] = &[
+    r"C:\Windows\Fonts\seguisb.ttf",
     "/usr/share/fonts/TTF/seguisb.ttf",
     "/usr/share/fonts/noto/NotoSans-Medium.ttf",
     "/usr/share/fonts/TTF/NotoSans-Medium.ttf",
     "/usr/share/fonts/truetype/noto/NotoSans-Medium.ttf",
 ];
-const FALLBACKS: [&str; 4] = [
+const FALLBACKS: &[&str] = &[
+    r"C:\Windows\Fonts\seguisym.ttf",
+    r"C:\Windows\Fonts\msyh.ttc",
     "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
     "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",

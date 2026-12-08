@@ -3,9 +3,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -23,7 +20,8 @@ struct State {
     settings: Settings,
     hyprland: bool,
     exe: String,
-    /// Window that had focus before the popup opened (address, class).
+    /// Window that had focus before the popup opened (address, class; on
+    /// Windows the HWND as a number).
     prev_window: Option<(String, String)>,
     last_spawn: Option<Instant>,
     bound_combo: Option<String>,
@@ -41,16 +39,13 @@ pub fn run() {
         eprintln!("pouch: daemon is already running");
         return;
     }
-    let sock = paths::socket_path();
-    let _ = fs::remove_file(&sock);
-    let listener = match UnixListener::bind(&sock) {
-        Ok(l) => l,
+    let server = match crate::ipc::Server::bind() {
+        Ok(s) => s,
         Err(e) => {
-            eprintln!("pouch: cannot listen on {}: {e}", sock.display());
+            eprintln!("pouch: cannot listen on {}: {e}", paths::socket_path().display());
             std::process::exit(1);
         }
     };
-    let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
 
     let hyprland = hypr::available();
     let state: Shared = Arc::new(Mutex::new(State {
@@ -70,17 +65,30 @@ pub fn run() {
         restore_focus_mode();
     }
 
+    #[cfg(windows)]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::win::spawn_hotkey_listener(tx);
+        let st = state.clone();
+        thread::spawn(move || {
+            for () in rx {
+                handle(Request::Toggle, &st);
+            }
+        });
+    }
+
     apply_desktop_integration(&state);
     eprintln!(
         "pouch: daemon started ({}), shortcut {}",
-        if hyprland { "Hyprland" } else { "generic Wayland" },
+        if cfg!(windows) { "Windows" } else if hyprland { "Hyprland" } else { "generic Wayland" },
         state.lock().unwrap().settings.hotkey_string()
     );
 
     {
         let st = state.clone();
-        thread::spawn(move || watch_clipboard(st));
+        thread::spawn(move || clip::watch(|| on_clipboard_change(&st)));
     }
+    #[cfg(unix)]
     if hyprland {
         let st = state.clone();
         thread::spawn(move || hypr::watch_config_reloads(|| apply_desktop_integration(&st)));
@@ -90,15 +98,31 @@ pub fn run() {
         crate::tray::spawn(move |ev| on_tray(ev, &st));
     }
 
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+    loop {
+        let Some((stream, req)) = server.accept() else { continue };
         let st = state.clone();
-        thread::spawn(move || handle_client(stream, st));
+        thread::spawn(move || {
+            let resp = match req {
+                Ok(req) => handle(req, &st),
+                Err(e) => Response::err(e),
+            };
+            crate::ipc::reply(stream, &resp);
+        });
     }
 }
 
 fn apply_desktop_integration(state: &Shared) {
     let mut st = state.lock().unwrap();
+    #[cfg(windows)]
+    {
+        let s = &st.settings;
+        if let Err(e) = crate::win::set_hotkey(&s.hotkey_mods, &s.hotkey_key, s.bind_hotkey) {
+            eprintln!("pouch: shortcut: {e}");
+        }
+        st.bound_combo = Some(st.settings.hotkey_string());
+        return;
+    }
+    #[allow(unreachable_code)]
     if !st.hyprland {
         return;
     }
@@ -115,25 +139,6 @@ fn apply_desktop_integration(state: &Shared) {
         eprintln!("pouch: hyprland: {e}");
     }
     st.bound_combo = Some(st.settings.hotkey_string());
-}
-
-fn handle_client(stream: UnixStream, state: Shared) {
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    });
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
-        return;
-    }
-    let resp = match serde_json::from_str::<Request>(&line) {
-        Ok(req) => handle(req, &state),
-        Err(e) => Response::err(format!("bad request: {e}")),
-    };
-    let mut out = serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".into());
-    out.push('\n');
-    let mut stream = stream;
-    let _ = stream.write_all(out.as_bytes());
 }
 
 fn handle(req: Request, state: &Shared) -> Response {
@@ -168,7 +173,9 @@ fn handle(req: Request, state: &Shared) -> Response {
         }
         Request::Quit => {
             close_popup();
-            restore_focus_mode();
+            if state.lock().unwrap().hyprland {
+                restore_focus_mode();
+            }
             let _ = fs::remove_file(paths::socket_path());
             thread::spawn(|| {
                 thread::sleep(Duration::from_millis(100));
@@ -283,60 +290,13 @@ pub fn content_hash(mime: &str, bytes: &[u8]) -> String {
 
 /// Clear the clipboard if it still holds the content with this hash.
 fn clear_if_current(hash: &str) {
-    let Ok(types) = clip::mime_types() else { return };
-    let mime = if types.iter().any(|t| t.starts_with("text/") || t == "UTF8_STRING") {
-        "text/plain"
-    } else if let Some(t) = types.iter().find(|t| t.starts_with("image/")) {
-        t.as_str()
-    } else {
-        return;
-    };
-    let read = wl_clipboard_rs::paste::get_contents(
-        wl_clipboard_rs::paste::ClipboardType::Regular,
-        wl_clipboard_rs::paste::Seat::Unspecified,
-        wl_clipboard_rs::paste::MimeType::Specific(mime),
-    );
-    if let Ok((mut pipe, _)) = read {
-        let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
-        let mime_for_hash = if mime.starts_with("image/") { mime } else { "text/plain" };
-        if content_hash(mime_for_hash, &buf) == hash {
-            clip::clear();
-        }
+    if clip::current_hash().as_deref() == Some(hash) {
+        clip::clear();
     }
 }
 
 // ---------------------------------------------------------------------------
 // Clipboard watcher
-
-fn watch_clipboard(state: Shared) {
-    loop {
-        let child = Command::new("wl-paste")
-            .args(["--watch", "echo", "changed"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-        match child {
-            Ok(mut child) => {
-                if let Some(out) = child.stdout.take() {
-                    for line in BufReader::new(out).lines() {
-                        if line.is_err() {
-                            break;
-                        }
-                        on_clipboard_change(&state);
-                    }
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            Err(e) => {
-                eprintln!("pouch: cannot run wl-paste (install wl-clipboard): {e}");
-                thread::sleep(Duration::from_secs(30));
-            }
-        }
-        thread::sleep(Duration::from_secs(1));
-    }
-}
 
 fn on_clipboard_change(state: &Shared) {
     let (settings, paused) = {
@@ -429,9 +389,7 @@ fn popup_alive() -> bool {
 fn close_popup() {
     if let Some(pid) = util::read_pid(&paths::popup_pid_file()) {
         if util::pid_alive(pid) {
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
+            util::kill(pid);
         }
     }
     let _ = fs::remove_file(paths::popup_pid_file());
@@ -444,8 +402,13 @@ pub struct Geometry {
     pub w: f64,
     pub h: f64,
     pub snapshot: bool,
+    /// Windows: `x`/`y` are physical pixels, `w`/`h` logical; this is the
+    /// monitor's scale. 0 elsewhere.
+    #[serde(default)]
+    pub scale: f64,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn compute_geometry(settings: &Settings) -> Geometry {
     let (w, h) = (settings.popup_width as f64, settings.popup_height as f64);
     let cursor = hypr::cursor_pos().unwrap_or((0.0, 0.0));
@@ -459,7 +422,7 @@ fn compute_geometry(settings: &Settings) -> Geometry {
         .or(mons.first())
         .cloned();
     let Some(m) = mon else {
-        return Geometry { x: 0.0, y: 0.0, w, h, snapshot: false };
+        return Geometry { x: 0.0, y: 0.0, w, h, snapshot: false, scale: 0.0 };
     };
     let margin = 12.0;
     let left = m.x + m.reserved[0] + margin;
@@ -483,6 +446,7 @@ fn compute_geometry(settings: &Settings) -> Geometry {
         w,
         h,
         snapshot: false,
+        scale: 0.0,
     }
 }
 
@@ -498,6 +462,13 @@ fn open_popup(state: &Shared) {
         (st.settings.clone(), st.hyprland, st.exe.clone())
     };
 
+    #[cfg(windows)]
+    {
+        open_popup_windows(state, &settings, &exe);
+        let _ = hyprland;
+        return;
+    }
+    #[allow(unreachable_code)]
     let mut geo = if hyprland {
         compute_geometry(&settings)
     } else {
@@ -596,6 +567,33 @@ fn restore_focus_mode() {
     let _ = fs::remove_file(path);
 }
 
+#[cfg(windows)]
+fn open_popup_windows(state: &Shared, settings: &Settings, exe: &str) {
+    use std::os::windows::process::CommandExt;
+    let fg = crate::win::foreground_window();
+    state.lock().unwrap().prev_window = (fg != 0).then(|| (fg.to_string(), String::new()));
+
+    let mut geo = crate::win::popup_geometry(settings);
+    if settings.background == BackgroundMode::GlobalBlur && settings.blur_engine == BlurEngine::Snapshot {
+        let (pw, ph) = ((geo.w * geo.scale).round() as i32, (geo.h * geo.scale).round() as i32);
+        if let Some(img) = crate::win::capture(geo.x as i32, geo.y as i32, pw, ph) {
+            geo.snapshot = img.save(paths::snapshot_file()).is_ok();
+        }
+    }
+    let _ = util::atomic_write(
+        &paths::popup_geometry_file(),
+        &serde_json::to_vec(&geo).unwrap_or_default(),
+    );
+    crate::win::allow_foreground();
+    let _ = Command::new(exe)
+        .arg("ui")
+        .creation_flags(crate::win::DETACHED)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 fn open_settings(state: &Shared) {
     close_popup();
     let (hyprland, exe) = {
@@ -607,14 +605,21 @@ fn open_settings(state: &Shared) {
             if hyprland {
                 hypr::focus_class(hypr::SETTINGS_CLASS);
             }
+            #[cfg(windows)]
+            crate::win::focus_process_window(pid as u32);
             return;
         }
     }
-    let _ = Command::new(&exe)
-        .arg("settings-ui")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn();
+    #[cfg(windows)]
+    crate::win::allow_foreground();
+    let mut cmd = Command::new(&exe);
+    cmd.arg("settings-ui").stdin(Stdio::null()).stdout(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::win::DETACHED);
+    }
+    let _ = cmd.spawn();
 }
 
 /// Press Ctrl+V (Ctrl+Shift+V in terminals) in the window that had focus
@@ -625,6 +630,26 @@ fn schedule_paste(state: &Shared) {
         (st.prev_window.clone(), st.settings.clone(), st.hyprland)
     };
     let Some((addr, class)) = prev else { return };
+    #[cfg(windows)]
+    {
+        let _ = (hyprland, class, settings);
+        thread::spawn(move || {
+            let start = Instant::now();
+            while popup_alive() && start.elapsed() < Duration::from_millis(1500) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            thread::sleep(Duration::from_millis(60));
+            if let Ok(hwnd) = addr.parse::<isize>() {
+                if crate::win::foreground_window() != hwnd {
+                    crate::win::force_foreground(hwnd);
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            crate::win::send_paste();
+        });
+        return;
+    }
+    #[allow(unreachable_code)]
     if !hyprland {
         return;
     }
@@ -642,6 +667,20 @@ fn schedule_paste(state: &Shared) {
 }
 
 /// Start the daemon in the background (used when `pouch toggle` finds none).
+#[cfg(windows)]
+pub fn spawn_detached() {
+    use std::os::windows::process::CommandExt;
+    let _ = Command::new(util::exe_path())
+        .arg("daemon")
+        .creation_flags(crate::win::DETACHED)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// Start the daemon in the background (used when `pouch toggle` finds none).
+#[cfg(unix)]
 pub fn spawn_detached() {
     let exe = util::exe_path();
     unsafe {
@@ -655,10 +694,12 @@ pub fn spawn_detached() {
     }
 }
 
+#[cfg(unix)]
 trait PreExecSetsid {
     unsafe fn pre_exec_setsid(&mut self) -> &mut Self;
 }
 
+#[cfg(unix)]
 impl PreExecSetsid for Command {
     unsafe fn pre_exec_setsid(&mut self) -> &mut Self {
         use std::os::unix::process::CommandExt;

@@ -45,15 +45,23 @@ pub fn run() -> eframe::Result {
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(false)
-            .with_always_on_top(),
+            .with_always_on_top()
+            .with_icon(crate::ui::settings::window_icon()),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
+    };
+    // Windows: start hidden, then place it in physical pixels and show it
+    // (see `Popup::windows_setup`).
+    #[cfg(windows)]
+    let options = eframe::NativeOptions {
+        viewport: options.viewport.with_visible(false).with_taskbar(false),
+        ..options
     };
     let snapshot = geo.map(|g| g.snapshot).unwrap_or(false);
     let result = eframe::run_native(
         "pouch-popup",
         options,
-        Box::new(move |cc| Ok(Box::new(Popup::new(cc, settings, snapshot)))),
+        Box::new(move |cc| Ok(Box::new(Popup::new(cc, settings, snapshot, geo)))),
     );
     remove_pid();
     result
@@ -158,6 +166,11 @@ struct Popup {
     backdrop: Option<TextureHandle>,
     backdrop_ready: bool,
     snapshot: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    geo: Option<Geometry>,
+    /// Frames since the window was shown (Windows placement / focus).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    shown_frames: u32,
 
     dialog: Option<Dialog>,
     work_rx: Option<Receiver<Work>>,
@@ -169,7 +182,12 @@ struct Popup {
 }
 
 impl Popup {
-    fn new(cc: &eframe::CreationContext<'_>, settings: Settings, snapshot: bool) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        settings: Settings,
+        snapshot: bool,
+        geo: Option<Geometry>,
+    ) -> Self {
         let ctx = &cc.egui_ctx;
         crate::ui::install_fonts(ctx);
         let pal = Palette::from_settings(&settings);
@@ -198,6 +216,8 @@ impl Popup {
             backdrop: None,
             backdrop_ready: false,
             snapshot,
+            geo,
+            shown_frames: 0,
             dialog: None,
             work_rx: None,
             toast: None,
@@ -308,7 +328,10 @@ impl eframe::App for Popup {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.windows_setup(ctx, frame);
+        let _ = &frame;
         self.poll_files();
         self.poll_work(ctx);
         while let Ok((id, frames)) = self.gif_rx.try_recv() {
@@ -374,6 +397,44 @@ impl eframe::App for Popup {
         for a in actions {
             self.run_action(a);
         }
+    }
+}
+
+#[cfg(windows)]
+impl Popup {
+    /// First frames on Windows: put the window under the cursor (physical
+    /// pixels, so mixed-DPI monitors work), round its corners, turn on acrylic
+    /// for live blur, show it and take keyboard focus.
+    fn windows_setup(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.shown_frames > 12 {
+            return;
+        }
+        self.shown_frames += 1;
+        let Some(hwnd) = crate::win::window_handle(frame) else { return };
+        if self.shown_frames == 1 {
+            if let Some(geo) = &self.geo {
+                crate::win::place_window(hwnd, geo);
+            }
+            let live = self.settings.background == BackgroundMode::GlobalBlur
+                && !(self.settings.blur_engine == BlurEngine::Snapshot && self.snapshot);
+            if !crate::win::style_popup(hwnd, self.pal.dark, live) {
+                // No acrylic on this Windows version: use the solid panel.
+                self.settings.background = BackgroundMode::Solid;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        } else {
+            if self.shown_frames <= 3 {
+                // Moving onto a monitor with another scale resizes the window;
+                // put it back where it belongs.
+                if let Some(geo) = &self.geo {
+                    crate::win::place_window(hwnd, geo);
+                }
+            }
+            if ctx.input(|i| i.viewport().focused) != Some(true) {
+                crate::win::force_foreground(hwnd);
+            }
+        }
+        ctx.request_repaint();
     }
 }
 
@@ -1746,6 +1807,12 @@ impl Popup {
     }
 }
 
+#[cfg(windows)]
+fn fallback_copy(mime: &str, data: &[u8]) {
+    let _ = crate::clip::set(mime, data.to_vec(), false);
+}
+
+#[cfg(unix)]
 fn fallback_copy(mime: &str, data: &[u8]) {
     use std::io::Write;
     let mut cmd = std::process::Command::new("wl-copy");

@@ -101,3 +101,56 @@ pub fn set(mime: &str, data: Vec<u8>, sensitive: bool) -> Result<(), String> {
 pub fn clear() {
     let _ = copy::clear(copy::ClipboardType::Regular, copy::Seat::All);
 }
+
+/// Hash (as `daemon::content_hash`) of what is on the clipboard now, including
+/// content marked sensitive.
+pub fn current_hash() -> Option<String> {
+    let types = mime_types().ok()?;
+    let mime = if types.iter().any(|t| t.starts_with("text/") || t == "UTF8_STRING") {
+        "text/plain"
+    } else {
+        types.iter().find(|t| t.starts_with("image/"))?.as_str()
+    };
+    let (mut pipe, _) = paste::get_contents(
+        ClipboardType::Regular,
+        Seat::Unspecified,
+        PasteMime::Specific(mime),
+    )
+    .ok()?;
+    let mut buf = Vec::new();
+    pipe.read_to_end(&mut buf).ok()?;
+    Some(crate::daemon::content_hash(mime, &buf))
+}
+
+/// Call `on_change` every time the clipboard changes (runs forever).
+pub fn watch(mut on_change: impl FnMut()) {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    loop {
+        let child = Command::new("wl-paste")
+            .args(["--watch", "echo", "changed"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        match child {
+            Ok(mut child) => {
+                if let Some(out) = child.stdout.take() {
+                    for line in std::io::BufReader::new(out).lines() {
+                        if line.is_err() {
+                            break;
+                        }
+                        on_change();
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Err(e) => {
+                eprintln!("pouch: cannot run wl-paste (install wl-clipboard): {e}");
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}

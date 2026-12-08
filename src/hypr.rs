@@ -3,8 +3,11 @@
 //! Nothing here edits the user's config files: binds and window rules are
 //! registered at runtime and re-registered when Hyprland reloads its config.
 
+#[cfg(unix)]
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -16,7 +19,8 @@ pub const POPUP_CLASS: &str = "pouch-popup";
 pub const SETTINGS_CLASS: &str = "pouch-settings";
 
 pub fn available() -> bool {
-    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+    cfg!(unix)
+        && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
         && Command::new("hyprctl")
             .arg("version")
             .output()
@@ -290,6 +294,7 @@ pub fn focus_class(class: &str) {
     ));
 }
 
+#[cfg(unix)]
 fn event_socket() -> Option<PathBuf> {
     let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
     let base = dirs::runtime_dir()?;
@@ -297,6 +302,7 @@ fn event_socket() -> Option<PathBuf> {
 }
 
 /// Block forever, calling `on_reload` every time Hyprland reloads its config.
+#[cfg(unix)]
 pub fn watch_config_reloads(mut on_reload: impl FnMut()) {
     loop {
         if let Some(path) = event_socket() {
@@ -316,6 +322,7 @@ pub fn watch_config_reloads(mut on_reload: impl FnMut()) {
 }
 
 /// Lua snippet for autostart (written only when the user asks in Settings).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn autostart_snippet(exe: &str) -> String {
     format!(
         "-- Added by Pouch Clipboard (Settings > Startup). Delete this file to undo.\nhl.on(\"hyprland.start\", function()\n  hl.exec_cmd({})\nend)\n",

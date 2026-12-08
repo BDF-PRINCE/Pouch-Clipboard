@@ -61,9 +61,11 @@ pub fn run() -> eframe::Result {
             .with_title("Pouch Settings")
             .with_inner_size([1000.0, 700.0])
             .with_min_inner_size([760.0, 520.0])
+            .with_icon(window_icon())
             .with_decorations(false)
             .with_transparent(true),
         renderer: eframe::Renderer::Glow,
+        centered: cfg!(windows),
         ..Default::default()
     };
     let r = eframe::run_native(
@@ -93,6 +95,8 @@ struct SettingsApp {
     confirm_clear: Option<Instant>,
     emoji: EmojiRenderer,
     hyprland: bool,
+    /// The Pouch icon (assets/pouch-icon.svg) in the accent color.
+    logo: Option<TextureHandle>,
 }
 
 impl SettingsApp {
@@ -100,6 +104,7 @@ impl SettingsApp {
         crate::ui::install_fonts(&cc.egui_ctx);
         let s = Settings::load();
         let pal = Palette::from_settings(&s);
+        let s_accent = pal.accent;
         crate::ui::apply_style(&cc.egui_ctx, &pal, &s);
         Self {
             saved: s.clone(),
@@ -123,6 +128,7 @@ impl SettingsApp {
             confirm_clear: None,
             emoji: EmojiRenderer::new(),
             hyprland: hypr::available(),
+            logo: logo_texture(&cc.egui_ctx, s_accent),
         }
     }
 
@@ -153,6 +159,7 @@ impl eframe::App for SettingsApp {
                 || self.s.panel_opacity != self.saved.panel_opacity
                 || self.s.font_scale != self.saved.font_scale;
             if style_changed {
+                self.logo = logo_texture(ctx, Palette::from_settings(&self.s).accent);
                 self.pal = Palette::from_settings(&self.s);
                 crate::ui::apply_style(ctx, &self.pal, &self.s);
             }
@@ -221,12 +228,7 @@ impl eframe::App for SettingsApp {
         if drag.drag_started() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        icons::paint(
-            ui.painter(),
-            Rect::from_center_size(pos2(title.left() + 26.0, title.center().y), vec2(18.0, 18.0)),
-            Icon::Clipboard,
-            pal.accent,
-        );
+        paint_logo(ui, &self.logo, Rect::from_center_size(pos2(title.left() + 26.0, title.center().y), vec2(18.0, 18.0)));
         ui.painter().text(
             pos2(title.left() + 46.0, title.center().y),
             Align2::LEFT_CENTER,
@@ -313,7 +315,7 @@ impl SettingsApp {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
         let c = Rect::from_center_size(pos2(r.left() + 28.0, r.center().y), vec2(44.0, 44.0));
         ui.painter().circle_filled(c.center(), 22.0, with_alpha(pal.accent, 0.2));
-        icons::paint(ui.painter(), c.shrink(11.0), Icon::Clipboard, pal.accent);
+        paint_logo(ui, &self.logo, c.shrink(10.0));
         ui.painter().text(pos2(c.right() + 12.0, r.center().y - 9.0), Align2::LEFT_CENTER, "Pouch Clipboard", medium(15.0), pal.text);
         ui.painter().text(
             pos2(c.right() + 12.0, r.center().y + 10.0),
@@ -615,7 +617,12 @@ impl SettingsApp {
         match s.background {
             BackgroundMode::GlobalBlur => {
                 self.group(ui, "Global blur");
-                self.row(ui, Some(Icon::Blur), "Blur engine", "Live: the compositor blurs in real time (video, animations). Snapshot: Pouch blurs a capture of the area, with its own strength.", |ui| {
+                let engine_desc = if cfg!(windows) {
+                    "Live: Windows 11 acrylic, blurred in real time. Snapshot: Pouch blurs a capture of the area, with its own strength."
+                } else {
+                    "Live: the compositor blurs in real time (video, animations). Snapshot: Pouch blurs a capture of the area, with its own strength."
+                };
+                self.row(ui, Some(Icon::Blur), "Blur engine", engine_desc, |ui| {
                     segmented(ui, &pal, &mut s.blur_engine, &[(BlurEngine::Compositor, "Live"), (BlurEngine::Snapshot, "Snapshot")]);
                 });
                 if s.blur_engine == BlurEngine::Snapshot {
@@ -626,7 +633,9 @@ impl SettingsApp {
                 self.row(ui, None, "Tint", "How much of the panel color sits on top of the blur (acrylic tint)", |ui| {
                     slider(ui, &mut s.global_blur_tint, 0.0..=1.0, "");
                 });
-                if s.blur_engine == BlurEngine::Compositor {
+                if s.blur_engine == BlurEngine::Compositor && cfg!(windows) {
+                    self.info_card(ui, Icon::Info, "Acrylic needs Windows 11. On Windows 10 Pouch uses the solid panel instead; pick Snapshot for a blur there.");
+                } else if s.blur_engine == BlurEngine::Compositor {
                     if !self.hyprland {
                         self.info_card(ui, Icon::Info, "Live blur needs a compositor that blurs translucent windows (Hyprland, KDE, Wayfire). Use Snapshot elsewhere.");
                     }
@@ -1074,7 +1083,12 @@ impl SettingsApp {
                 });
             });
         ui.add_space(4.0);
-        self.row(ui, Some(Icon::Keyboard), "Register the shortcut with Hyprland", "Binds it at runtime through hyprctl. Your config files are not edited.", |ui| {
+        let (bind_title, bind_desc) = if cfg!(windows) {
+            ("Listen for this shortcut", "Pouch catches it system-wide. With Win + V it replaces Windows' own clipboard history while Pouch runs.")
+        } else {
+            ("Register the shortcut with Hyprland", "Binds it at runtime through hyprctl. Your config files are not edited.")
+        };
+        self.row(ui, Some(Icon::Keyboard), bind_title, bind_desc, |ui| {
             toggle(ui, &pal, &mut s.bind_hotkey);
         });
 
@@ -1082,7 +1096,7 @@ impl SettingsApp {
         if self.hyprland && self.conflicts.0 != combo {
             self.conflicts = (combo.clone(), hypr::conflicting_binds(&s.hotkey_mods, &s.hotkey_key));
         }
-        if s.bind_hotkey {
+        if s.bind_hotkey && !cfg!(windows) {
             let desc = if self.conflicts.1.is_empty() {
                 "Nothing else uses this shortcut right now.".to_string()
             } else {
@@ -1095,10 +1109,10 @@ impl SettingsApp {
                 self.info_card(ui, Icon::Info, &format!("While Pouch runs, {combo} opens Pouch instead. Your own bind comes back if you turn this off and reload Hyprland (or change the shortcut)."));
             }
         }
-        if !self.hyprland {
+        if !self.hyprland && !cfg!(windows) {
             self.info_card(ui, Icon::Info, "Not on Hyprland: add a shortcut in your desktop's keyboard settings that runs the command below.");
         }
-        let cmd = format!("{} toggle", hypr::sh_quote(&util::exe_path()));
+        let cmd = util::toggle_command();
         let mut copy = false;
         self.row(ui, None, "Command to open the popup", &cmd, |ui| {
             copy = button(ui, &pal, "Copy", false).clicked();
@@ -1163,12 +1177,15 @@ impl SettingsApp {
         let auto = autostart_state();
         let mut want = auto == AutoStart::On;
         let desc = match auto {
+            AutoStart::On if cfg!(windows) => "Starts when you sign in (Startup apps)".to_string(),
+            AutoStart::Off if cfg!(windows) => "Adds Pouch to your Startup apps".to_string(),
             AutoStart::On => "Starts with Hyprland (~/.config/hypr/config/pouch.lua)".to_string(),
             AutoStart::Off => "Adds ~/.config/hypr/config/pouch.lua and a require line to hyprland.lua (a backup is kept)".to_string(),
             AutoStart::Unsupported(ref why) => why.clone(),
         };
         let supported = !matches!(auto, AutoStart::Unsupported(_));
-        self.row(ui, None, "Start Pouch with Hyprland", &desc, |ui| {
+        let start_title = if cfg!(windows) { "Start Pouch when you sign in" } else { "Start Pouch with Hyprland" };
+        self.row(ui, None, start_title, &desc, |ui| {
             ui.add_enabled_ui(supported, |ui| {
                 toggle(ui, &pal, &mut want);
             });
@@ -1177,8 +1194,8 @@ impl SettingsApp {
             let r = set_autostart(want);
             self.status = Some((
                 match r {
-                    Ok(()) if want => "Pouch will start with Hyprland".into(),
-                    Ok(()) => "Removed from Hyprland startup".into(),
+                    Ok(()) if want => "Pouch will start automatically".into(),
+                    Ok(()) => "Removed from startup".into(),
                     Err(e) => format!("Couldn't change startup: {e}"),
                 },
                 Instant::now(),
@@ -1200,7 +1217,7 @@ impl SettingsApp {
                 open = button(ui, &pal, "Open", false).clicked();
             });
             if open {
-                let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+                util::open(&dir.to_string_lossy());
             }
         }
     }
@@ -1219,6 +1236,7 @@ impl SettingsApp {
                     ui.vertical_centered(|ui| add(ui));
                 });
         };
+        let logo = self.logo.clone();
         let mut open_github = false;
         let mut open_kofi = false;
         ui.vertical_centered(|ui| {
@@ -1229,7 +1247,7 @@ impl SettingsApp {
             card(ui, &mut |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
                 ui.painter().rect_filled(r, 12, with_alpha(pal.accent, 0.2));
-                icons::paint(ui.painter(), r.shrink(14.0), Icon::Clipboard, pal.accent);
+                paint_logo(ui, &logo, r.shrink(12.0));
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("Pouch Clipboard").font(medium(20.0)).color(pal.text));
                 ui.label(egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).size(13.0).color(pal.text2));
@@ -1270,12 +1288,7 @@ const KOFI_URL: &str = "https://ko-fi.com/bdf_prince";
 const KOFI_RED: Color32 = Color32::from_rgb(255, 94, 91);
 
 fn open_url(url: &str) {
-    let _ = std::process::Command::new("xdg-open")
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    util::open(url);
 }
 
 /// Accent-colored text link with a hover underline.
@@ -1313,6 +1326,22 @@ fn kofi_button(ui: &mut Ui) -> egui::Response {
     icons::paint(p, Rect::from_center_size(pos2(r.left() + 24.0, r.center().y), vec2(20.0, 20.0)), Icon::Coffee, Color32::WHITE);
     p.galley(pos2(r.left() + 42.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
     resp
+}
+
+fn logo_texture(ctx: &egui::Context, accent: Color32) -> Option<TextureHandle> {
+    let img = crate::brand::glyph(128, [accent.r(), accent.g(), accent.b()], 0.0)?;
+    Some(crate::ui::texture_from_rgba(ctx, "pouch-logo", &img))
+}
+
+fn paint_logo(ui: &Ui, logo: &Option<TextureHandle>, rect: Rect) {
+    if let Some(t) = logo {
+        egui::Image::new((t.id(), rect.size())).paint_at(ui, rect);
+    }
+}
+
+pub fn window_icon() -> egui::IconData {
+    let img = crate::brand::app_icon(64).unwrap_or_else(|| image::RgbaImage::new(1, 1));
+    egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
 }
 
 fn keycap(ui: &mut Ui, pal: &Palette, label: &str) {
@@ -1387,13 +1416,30 @@ fn sample_wallpaper(w: u32, h: u32) -> image::RgbaImage {
 enum AutoStart {
     On,
     Off,
+    #[cfg_attr(windows, allow(dead_code))]
     Unsupported(String),
 }
 
+#[cfg(unix)]
 fn hypr_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_default().join("hypr")
 }
 
+#[cfg(windows)]
+fn autostart_state() -> AutoStart {
+    if crate::win::autostart_enabled() {
+        AutoStart::On
+    } else {
+        AutoStart::Off
+    }
+}
+
+#[cfg(windows)]
+fn set_autostart(on: bool) -> Result<(), String> {
+    crate::win::set_autostart(on, &util::persistent_exe_path())
+}
+
+#[cfg(unix)]
 fn autostart_state() -> AutoStart {
     let main = hypr_dir().join("hyprland.lua");
     let Ok(text) = std::fs::read_to_string(&main) else {
@@ -1409,6 +1455,7 @@ fn autostart_state() -> AutoStart {
     }
 }
 
+#[cfg(unix)]
 fn set_autostart(on: bool) -> Result<(), String> {
     let main = hypr_dir().join("hyprland.lua");
     let text = std::fs::read_to_string(&main).map_err(|e| e.to_string())?;
@@ -1416,7 +1463,7 @@ fn set_autostart(on: bool) -> Result<(), String> {
     let line = "require(\"config/pouch\")";
     if on {
         std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(&file, hypr::autostart_snippet(&util::exe_path())).map_err(|e| e.to_string())?;
+        std::fs::write(&file, hypr::autostart_snippet(&util::persistent_exe_path())).map_err(|e| e.to_string())?;
         if !text.contains(line) {
             std::fs::write(main.with_extension("lua.pouch-backup"), &text).map_err(|e| e.to_string())?;
             let mut new = text.clone();

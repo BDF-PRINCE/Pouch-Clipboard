@@ -10,7 +10,8 @@ use swash::shape::ShapeContext;
 use swash::zeno::Format;
 use swash::FontRef;
 
-const FONT_PATHS: [&str; 5] = [
+const FONT_PATHS: &[&str] = &[
+    r"C:\Windows\Fonts\seguiemj.ttf",
     "/usr/share/fonts/noto/NotoColorEmoji.ttf",
     "/usr/share/fonts/TTF/NotoColorEmoji.ttf",
     "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
