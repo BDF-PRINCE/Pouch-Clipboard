@@ -5,22 +5,20 @@ use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS,
+    CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-    WNDCLASSW,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, ICONINFO,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 
 use crate::store::{History, Vault};
@@ -145,10 +143,10 @@ unsafe fn make_icon(paused: bool) -> HICON {
         return std::ptr::null_mut();
     }
     let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (size * size * 4) as usize);
-    for (d, p) in dst.chunks_exact_mut(4).zip(img.pixels()) {
-        d.copy_from_slice(&[p.0[2], p.0[1], p.0[0], p.0[3]]);
+    for (d, p) in dst.as_chunks_mut::<4>().0.iter_mut().zip(img.pixels()) {
+        *d = [p.0[2], p.0[1], p.0[0], p.0[3]];
     }
-    let mask_bits = vec![0u8; ((size + 15) / 16 * 2 * size) as usize];
+    let mask_bits = vec![0u8; (size.div_ceil(16) * 2 * size) as usize];
     let mask = CreateBitmap(size as i32, size as i32, 1, 1, mask_bits.as_ptr() as _);
     let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color_bmp };
     let icon = CreateIconIndirect(&info);
@@ -190,7 +188,12 @@ unsafe fn show_menu(hwnd: HWND) {
     AppendMenuW(menu, MF_STRING, ID_OPEN, wide("Open clipboard").as_ptr());
     AppendMenuW(menu, MF_STRING, ID_SETTINGS, wide("Settings").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-    AppendMenuW(menu, MF_STRING | if paused { MF_CHECKED } else { 0 }, ID_PAUSE, wide("Pause recording").as_ptr());
+    AppendMenuW(
+        menu,
+        MF_STRING | if paused { MF_CHECKED } else { 0 },
+        ID_PAUSE,
+        wide("Pause recording").as_ptr(),
+    );
     AppendMenuW(menu, MF_STRING, ID_CLEAR, wide("Clear clipboard history").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     AppendMenuW(menu, MF_STRING, ID_QUIT, wide("Quit Pouch").as_ptr());

@@ -32,10 +32,7 @@ impl ksni::Tray for PouchTray {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        [16, 22, 24, 32, 48, 64]
-            .iter()
-            .map(|s| icon(*s, self.paused))
-            .collect()
+        [16, 22, 24, 32, 48, 64].iter().map(|s| icon(*s, self.paused)).collect()
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {

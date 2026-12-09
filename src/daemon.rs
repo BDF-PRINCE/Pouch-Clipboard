@@ -55,7 +55,7 @@ pub fn run() {
         prev_window: None,
         last_spawn: None,
         bound_combo: None,
-        original_blur: if hyprland { hypr::get_blur() } else { None },
+        original_blur: if hyprland { original_blur() } else { None },
         ignore: HashMap::new(),
         paused: false,
     }));
@@ -80,8 +80,14 @@ pub fn run() {
     apply_desktop_integration(&state);
     eprintln!(
         "pouch: daemon started ({}), shortcut {}",
-        if cfg!(windows) { "Windows" } else if hyprland { "Hyprland" } else { "generic Wayland" },
-        state.lock().unwrap().settings.hotkey_string()
+        if cfg!(windows) {
+            "Windows"
+        } else if hyprland {
+            "Hyprland"
+        } else {
+            "generic Wayland"
+        },
+        util::lock(&state).settings.hotkey_string()
     );
 
     {
@@ -99,20 +105,48 @@ pub fn run() {
     }
 
     loop {
-        let Some((stream, req)) = server.accept() else { continue };
+        let mut conn = match server.accept() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("pouch: accept failed: {e}");
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
         let st = state.clone();
         thread::spawn(move || {
+            let Some(req) = conn.read_request() else { return };
             let resp = match req {
                 Ok(req) => handle(req, &st),
                 Err(e) => Response::err(e),
             };
-            crate::ipc::reply(stream, &resp);
+            conn.reply(&resp);
         });
     }
 }
 
+/// Hyprland's own blur size/passes before Pouch overrode them. Saved to a
+/// file while overridden, so a restarted daemon still knows the real values.
+fn original_blur() -> Option<(i64, i64)> {
+    let saved = fs::read_to_string(paths::blur_restore_file()).ok().and_then(|t| {
+        let mut it = t.split_whitespace().filter_map(|p| p.parse().ok());
+        Some((it.next()?, it.next()?))
+    });
+    saved.or_else(hypr::get_blur)
+}
+
+/// Put Hyprland's blur back if Pouch changed it.
+fn restore_blur(st: &State) {
+    if let (Some((s, p)), Some(current)) = (st.original_blur, hypr::get_blur()) {
+        if (s, p) != current {
+            hypr::set_blur(s, p);
+        }
+    }
+    let _ = fs::remove_file(paths::blur_restore_file());
+}
+
 fn apply_desktop_integration(state: &Shared) {
-    let mut st = state.lock().unwrap();
+    let mut st = util::lock(state);
     #[cfg(windows)]
     {
         let s = &st.settings;
@@ -126,15 +160,15 @@ fn apply_desktop_integration(state: &Shared) {
     if !st.hyprland {
         return;
     }
-    // Restore Hyprland's own blur if the override was just switched off.
-    if !st.settings.override_compositor_blur {
-        if let (Some((s, p)), Some((cs, cp))) = (st.original_blur, hypr::get_blur()) {
-            if (s, p) != (cs, cp) && st.bound_combo.is_some() {
-                hypr::set_blur(s, p);
-            }
+    if st.settings.override_compositor_blur {
+        if let Some((s, p)) = st.original_blur {
+            let _ = util::atomic_write(&paths::blur_restore_file(), format!("{s} {p}").as_bytes());
         }
+    } else if paths::blur_restore_file().exists() {
+        // The override was just switched off: put Hyprland's own blur back.
+        restore_blur(&st);
     }
-    let errors = hypr::apply(&st.settings, &st.exe, st.bound_combo.as_deref());
+    let errors = hypr::apply(&st.settings, &st.exe);
     for e in errors {
         eprintln!("pouch: hyprland: {e}");
     }
@@ -167,15 +201,18 @@ fn handle(req: Request, state: &Shared) -> Response {
             Response::ok()
         }
         Request::Reload => {
-            state.lock().unwrap().settings = Settings::load();
+            util::lock(state).settings = Settings::load();
             apply_desktop_integration(state);
             Response::ok()
         }
         Request::Quit => {
             close_popup();
-            if state.lock().unwrap().hyprland {
+            let st = util::lock(state);
+            if st.hyprland {
                 restore_focus_mode();
+                restore_blur(&st);
             }
+            drop(st);
             let _ = fs::remove_file(paths::socket_path());
             thread::spawn(|| {
                 thread::sleep(Duration::from_millis(100));
@@ -191,7 +228,9 @@ fn handle(req: Request, state: &Shared) -> Response {
             let Some((mime, data)) = entry.content() else {
                 return Response::err("item content is missing");
             };
-            History::mutate(|h| h.bump_id(&id));
+            if let Err(e) = History::mutate(|h| h.bump_id(&id)) {
+                eprintln!("pouch: couldn't update the history: {e}");
+            }
             if let Err(e) = clip::set(&mime, data, false) {
                 return Response::err(e);
             }
@@ -200,26 +239,18 @@ fn handle(req: Request, state: &Shared) -> Response {
             }
             Response::ok()
         }
-        Request::CopyRaw {
-            mime,
-            data,
-            secret,
-            add_to_history,
-            paste,
-        } => {
+        Request::CopyRaw { mime, data, secret, add_to_history, paste } => {
             let Ok(bytes) = B64.decode(data.as_bytes()) else {
                 return Response::err("bad data");
             };
-            let settings = state.lock().unwrap().settings.clone();
+            let settings = util::lock(state).settings.clone();
             let hash = content_hash(&mime, &bytes);
             if add_to_history && !secret {
                 ingest(state, content_from(&mime, bytes.clone()), &settings);
-            } else if !secret {
-                state
-                    .lock()
-                    .unwrap()
-                    .ignore
-                    .insert(hash.clone(), Instant::now() + Duration::from_secs(5));
+            } else {
+                // Keep the watcher from recording it.
+                let keep = ignore_for(secret, settings.secret_clear_seconds);
+                util::lock(state).ignore.insert(hash.clone(), Instant::now() + keep);
             }
             let sensitive = secret && settings.secret_hide_from_history;
             if let Err(e) = clip::set(&mime, bytes, sensitive) {
@@ -253,13 +284,11 @@ fn on_tray(ev: crate::tray::TrayEvent, state: &Shared) {
         TrayEvent::Settings => {
             handle(Request::OpenSettings, state);
         }
-        TrayEvent::SetPaused(p) => state.lock().unwrap().paused = p,
-        TrayEvent::ClearHistory => {
-            let removed = History::mutate(|h| std::mem::take(&mut h.entries));
-            for e in removed {
-                e.delete_files(false);
-            }
-        }
+        TrayEvent::SetPaused(p) => util::lock(state).paused = p,
+        TrayEvent::ClearHistory => match History::mutate(|h| std::mem::take(&mut h.entries)) {
+            Ok(removed) => removed.iter().for_each(|e| e.delete_files(false)),
+            Err(e) => eprintln!("pouch: couldn't clear the history: {e}"),
+        },
         TrayEvent::Quit => {
             handle(Request::Quit, state);
         }
@@ -268,12 +297,21 @@ fn on_tray(ev: crate::tray::TrayEvent, state: &Shared) {
 
 fn content_from(mime: &str, bytes: Vec<u8>) -> Content {
     if mime.starts_with("image/") {
-        Content::Image {
-            mime: mime.to_string(),
-            data: bytes,
-        }
+        Content::Image { mime: mime.to_string(), data: bytes }
     } else {
         Content::Text(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// How long the watcher must not record content Pouch itself put on the
+/// clipboard without asking for it to be recorded. A secret is ignored for as
+/// long as it may sit on the clipboard, whether or not it is also hidden from
+/// other clipboard managers.
+fn ignore_for(secret: bool, clear_seconds: u32) -> Duration {
+    match (secret, clear_seconds) {
+        (false, _) => Duration::from_secs(5),
+        (true, 0) => Duration::from_secs(24 * 3600),
+        (true, secs) => Duration::from_secs(secs as u64 + 5),
     }
 }
 
@@ -300,7 +338,7 @@ fn clear_if_current(hash: &str) {
 
 fn on_clipboard_change(state: &Shared) {
     let (settings, paused) = {
-        let st = state.lock().unwrap();
+        let st = util::lock(state);
         (st.settings.clone(), st.paused)
     };
     if paused {
@@ -318,7 +356,7 @@ fn ingest(state: &Shared, content: Content, settings: &Settings) {
         Content::Image { mime, data } => (mime.clone(), content_hash(mime, data)),
     };
     {
-        let mut st = state.lock().unwrap();
+        let mut st = util::lock(state);
         let now = Instant::now();
         st.ignore.retain(|_, exp| *exp > now);
         if st.ignore.contains_key(&hash) {
@@ -332,8 +370,13 @@ fn ingest(state: &Shared, content: Content, settings: &Settings) {
     }
 
     // Already known? Just move it to the top.
-    if History::mutate(|h| h.bump_hash(&hash)) {
-        return;
+    match History::mutate(|h| h.bump_hash(&hash)) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("pouch: couldn't update the history: {e}");
+            return;
+        }
     }
 
     let id = util::new_id();
@@ -347,9 +390,11 @@ fn ingest(state: &Shared, content: Content, settings: &Settings) {
             let thumb = format!("{id}.png");
             let img_path = paths::images_dir().join(&file);
             let thumb_path = paths::thumbs_dir().join(&thumb);
-            if util::atomic_write(&img_path, &data).is_err()
-                || util::atomic_write(&thumb_path, &thumb_png).is_err()
+            if let Err(e) = util::atomic_write(&img_path, &data)
+                .and_then(|()| util::atomic_write(&thumb_path, &thumb_png))
             {
+                eprintln!("pouch: couldn't store the image: {e}");
+                let _ = fs::remove_file(&img_path);
                 return;
             }
             EntryKind::Image {
@@ -362,18 +407,19 @@ fn ingest(state: &Shared, content: Content, settings: &Settings) {
             }
         }
     };
-    let entry = Entry {
-        id,
-        created: util::now_ms(),
-        hash,
-        kind,
-    };
-    let dropped = History::mutate(|h| {
+    let entry = Entry { id, created: util::now_ms(), hash, kind };
+    let image_files = (entry.image_path(), entry.thumb_path());
+    match History::mutate(|h| {
         h.entries.insert(0, entry);
         h.truncate(settings.max_items)
-    });
-    for d in dropped {
-        d.delete_files(false);
+    }) {
+        Ok(dropped) => dropped.iter().for_each(|d| d.delete_files(false)),
+        Err(e) => {
+            eprintln!("pouch: couldn't save the history: {e}");
+            for p in [image_files.0, image_files.1].into_iter().flatten() {
+                let _ = fs::remove_file(p);
+            }
+        }
     }
 }
 
@@ -381,9 +427,7 @@ fn ingest(state: &Shared, content: Content, settings: &Settings) {
 // Windows
 
 fn popup_alive() -> bool {
-    util::read_pid(&paths::popup_pid_file())
-        .map(util::pid_alive)
-        .unwrap_or(false)
+    util::read_pid(&paths::popup_pid_file()).map(util::pid_alive).unwrap_or(false)
 }
 
 fn close_popup() {
@@ -408,29 +452,30 @@ pub struct Geometry {
     pub scale: f64,
 }
 
-#[cfg_attr(windows, allow(dead_code))]
-fn compute_geometry(settings: &Settings) -> Geometry {
-    let (w, h) = (settings.popup_width as f64, settings.popup_height as f64);
-    let cursor = hypr::cursor_pos().unwrap_or((0.0, 0.0));
-    let mons = hypr::monitors();
-    let mon = mons
-        .iter()
-        .find(|m| {
-            cursor.0 >= m.x && cursor.0 < m.x + m.w && cursor.1 >= m.y && cursor.1 < m.y + m.h
-        })
-        .or_else(|| mons.iter().find(|m| m.focused))
-        .or(mons.first())
-        .cloned();
-    let Some(m) = mon else {
-        return Geometry { x: 0.0, y: 0.0, w, h, snapshot: false, scale: 0.0 };
-    };
-    let margin = 12.0;
-    let left = m.x + m.reserved[0] + margin;
-    let top = m.y + m.reserved[1] + margin;
-    let right = m.x + m.w - m.reserved[2] - margin;
-    let bottom = m.y + m.h - m.reserved[3] - margin;
+/// The usable part of a monitor (left, top, right, bottom), in the same units
+/// as the popup size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
 
-    let (mut x, mut y) = match settings.position {
+/// Where a `w`x`h` popup goes for `position`, kept inside `area` (with a 12 px
+/// margin scaled by `scale`). Shared by the Hyprland and Windows builds.
+pub fn place(
+    position: PopupPosition,
+    w: f64,
+    h: f64,
+    cursor: (f64, f64),
+    area: Area,
+    scale: f64,
+) -> (f64, f64) {
+    let margin = 12.0 * scale;
+    let (left, top) = (area.left + margin, area.top + margin);
+    let (right, bottom) = (area.right - margin, area.bottom - margin);
+    let (x, y) = match position {
         // Centered on the pointer (clamped to the screen below).
         PopupPosition::Cursor => (cursor.0 - w / 2.0, cursor.1 - h / 2.0),
         PopupPosition::Center => ((left + right - w) / 2.0, (top + bottom - h) / 2.0),
@@ -438,21 +483,36 @@ fn compute_geometry(settings: &Settings) -> Geometry {
         PopupPosition::BottomCenter => ((left + right - w) / 2.0, bottom - h),
         PopupPosition::TopRight => (right - w, top),
     };
-    x = x.clamp(left, (right - w).max(left));
-    y = y.clamp(top, (bottom - h).max(top));
-    Geometry {
-        x: x.round(),
-        y: y.round(),
-        w,
-        h,
-        snapshot: false,
-        scale: 0.0,
-    }
+    (x.clamp(left, (right - w).max(left)).round(), y.clamp(top, (bottom - h).max(top)).round())
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn compute_geometry(settings: &Settings) -> Geometry {
+    let (w, h) = (settings.popup_width as f64, settings.popup_height as f64);
+    let cursor = hypr::cursor_pos().unwrap_or((0.0, 0.0));
+    let mons = hypr::monitors();
+    let mon = mons
+        .iter()
+        .find(|m| cursor.0 >= m.x && cursor.0 < m.x + m.w && cursor.1 >= m.y && cursor.1 < m.y + m.h)
+        .or_else(|| mons.iter().find(|m| m.focused))
+        .or(mons.first())
+        .cloned();
+    let Some(m) = mon else {
+        return Geometry { x: 0.0, y: 0.0, w, h, snapshot: false, scale: 0.0 };
+    };
+    let area = Area {
+        left: m.x + m.reserved[0],
+        top: m.y + m.reserved[1],
+        right: m.x + m.w - m.reserved[2],
+        bottom: m.y + m.h - m.reserved[3],
+    };
+    let (x, y) = place(settings.position, w, h, cursor, area, 1.0);
+    Geometry { x, y, w, h, snapshot: false, scale: 0.0 }
 }
 
 fn open_popup(state: &Shared) {
     let (settings, hyprland, exe) = {
-        let mut st = state.lock().unwrap();
+        let mut st = util::lock(state);
         if let Some(t) = st.last_spawn {
             if t.elapsed() < Duration::from_millis(600) {
                 return;
@@ -478,12 +538,10 @@ fn open_popup(state: &Shared) {
     if hyprland {
         let prev = hypr::active_window()
             .filter(|(_, class)| class != hypr::POPUP_CLASS && class != hypr::SETTINGS_CLASS);
-        state.lock().unwrap().prev_window = prev;
+        util::lock(state).prev_window = prev;
 
         // Snapshot blur: grab the screen area behind where the popup will be.
-        if settings.background == BackgroundMode::GlobalBlur
-            && settings.blur_engine == BlurEngine::Snapshot
-        {
+        if settings.background == BackgroundMode::GlobalBlur && settings.blur_engine == BlurEngine::Snapshot {
             let region = format!("{},{} {}x{}", geo.x, geo.y, geo.w, geo.h);
             let ok = Command::new("grim")
                 .args(["-g", &region, "-t", "png", "-l", "0"])
@@ -495,27 +553,17 @@ fn open_popup(state: &Shared) {
             geo.snapshot = ok;
         }
     }
-    let _ = util::atomic_write(
-        &paths::popup_geometry_file(),
-        &serde_json::to_vec(&geo).unwrap_or_default(),
-    );
+    let _ = util::atomic_write(&paths::popup_geometry_file(), &serde_json::to_vec(&geo).unwrap_or_default());
 
     let cmd = format!("{} ui", hypr::sh_quote(&exe));
     if hyprland {
-        let rules = [
-            ("move", format!("{} {}", geo.x, geo.y)),
-            ("size", format!("{} {}", geo.w, geo.h)),
-        ];
+        let rules = [("move", format!("{} {}", geo.x, geo.y)), ("size", format!("{} {}", geo.w, geo.h))];
         if hypr::exec_with_rules(&cmd, &rules).is_ok() {
             hold_click_to_focus();
             return;
         }
     }
-    let _ = Command::new(&exe)
-        .arg("ui")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn();
+    let _ = Command::new(&exe).arg("ui").stdin(Stdio::null()).stdout(Stdio::null()).spawn();
 }
 
 /// Hyprland moves keyboard focus when the pointer merely moves onto another
@@ -524,10 +572,9 @@ fn open_popup(state: &Shared) {
 /// the popup is open, switch to click-to-focus so only a click elsewhere closes
 /// it, like Windows, then restore the user's values.
 fn hold_click_to_focus() {
-    let (Some(follow), Some(float_switch)) = (
-        hypr::get_int("input:follow_mouse"),
-        hypr::get_int("input:float_switch_override_focus"),
-    ) else {
+    let (Some(follow), Some(float_switch)) =
+        (hypr::get_int("input:follow_mouse"), hypr::get_int("input:float_switch_override_focus"))
+    else {
         return;
     };
     if paths::follow_mouse_file().exists() {
@@ -537,10 +584,7 @@ fn hold_click_to_focus() {
     if new_follow == follow && float_switch == 0 {
         return;
     }
-    let _ = util::atomic_write(
-        &paths::follow_mouse_file(),
-        format!("{follow} {float_switch}").as_bytes(),
-    );
+    let _ = util::atomic_write(&paths::follow_mouse_file(), format!("{follow} {float_switch}").as_bytes());
     hypr::set_focus_mode(new_follow, 0);
     thread::spawn(move || {
         let start = Instant::now();
@@ -571,7 +615,7 @@ fn restore_focus_mode() {
 fn open_popup_windows(state: &Shared, settings: &Settings, exe: &str) {
     use std::os::windows::process::CommandExt;
     let fg = crate::win::foreground_window();
-    state.lock().unwrap().prev_window = (fg != 0).then(|| (fg.to_string(), String::new()));
+    util::lock(state).prev_window = (fg != 0).then(|| (fg.to_string(), String::new()));
 
     let mut geo = crate::win::popup_geometry(settings);
     if settings.background == BackgroundMode::GlobalBlur && settings.blur_engine == BlurEngine::Snapshot {
@@ -580,10 +624,7 @@ fn open_popup_windows(state: &Shared, settings: &Settings, exe: &str) {
             geo.snapshot = img.save(paths::snapshot_file()).is_ok();
         }
     }
-    let _ = util::atomic_write(
-        &paths::popup_geometry_file(),
-        &serde_json::to_vec(&geo).unwrap_or_default(),
-    );
+    let _ = util::atomic_write(&paths::popup_geometry_file(), &serde_json::to_vec(&geo).unwrap_or_default());
     crate::win::allow_foreground();
     let _ = Command::new(exe)
         .arg("ui")
@@ -597,7 +638,7 @@ fn open_popup_windows(state: &Shared, settings: &Settings, exe: &str) {
 fn open_settings(state: &Shared) {
     close_popup();
     let (hyprland, exe) = {
-        let st = state.lock().unwrap();
+        let st = util::lock(state);
         (st.hyprland, st.exe.clone())
     };
     if let Some(pid) = util::read_pid(&paths::settings_pid_file()) {
@@ -626,7 +667,7 @@ fn open_settings(state: &Shared) {
 /// before the popup, once the popup is gone.
 fn schedule_paste(state: &Shared) {
     let (prev, settings, hyprland) = {
-        let st = state.lock().unwrap();
+        let st = util::lock(state);
         (st.prev_window.clone(), st.settings.clone(), st.hyprland)
     };
     let Some((addr, class)) = prev else { return };
@@ -679,33 +720,63 @@ pub fn spawn_detached() {
         .spawn();
 }
 
-/// Start the daemon in the background (used when `pouch toggle` finds none).
+/// Start the daemon in the background (used when `pouch toggle` finds none),
+/// in its own session so closing the terminal doesn't take it down.
 #[cfg(unix)]
 pub fn spawn_detached() {
-    let exe = util::exe_path();
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new(util::exe_path());
+    cmd.arg("daemon").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: setsid(2) is async-signal-safe and touches no memory, so it is
+    // sound to call between fork and exec.
     unsafe {
-        let _ = Command::new(exe)
-            .arg("daemon")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .pre_exec_setsid()
-            .spawn();
-    }
-}
-
-#[cfg(unix)]
-trait PreExecSetsid {
-    unsafe fn pre_exec_setsid(&mut self) -> &mut Self;
-}
-
-#[cfg(unix)]
-impl PreExecSetsid for Command {
-    unsafe fn pre_exec_setsid(&mut self) -> &mut Self {
-        use std::os::unix::process::CommandExt;
-        self.pre_exec(|| {
+        cmd.pre_exec(|| {
             libc::setsid();
             Ok(())
-        })
+        });
+    }
+    let _ = cmd.spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREEN: Area = Area { left: 0.0, top: 30.0, right: 1920.0, bottom: 1080.0 };
+
+    #[test]
+    fn placement_stays_on_screen() {
+        // Centered on the pointer...
+        assert_eq!(place(PopupPosition::Cursor, 360.0, 470.0, (960.0, 540.0), SCREEN, 1.0), (780.0, 305.0));
+        // ...but pushed back inside the margins near an edge.
+        assert_eq!(place(PopupPosition::Cursor, 360.0, 470.0, (5.0, 5.0), SCREEN, 1.0), (12.0, 42.0));
+        assert_eq!(
+            place(PopupPosition::Cursor, 360.0, 470.0, (1919.0, 1079.0), SCREEN, 1.0),
+            (1548.0, 598.0)
+        );
+        assert_eq!(place(PopupPosition::BottomRight, 360.0, 470.0, (0.0, 0.0), SCREEN, 1.0), (1548.0, 598.0));
+        assert_eq!(place(PopupPosition::TopRight, 360.0, 470.0, (0.0, 0.0), SCREEN, 1.0), (1548.0, 42.0));
+        assert_eq!(place(PopupPosition::Center, 360.0, 470.0, (0.0, 0.0), SCREEN, 1.0), (780.0, 320.0));
+        assert_eq!(place(PopupPosition::BottomCenter, 360.0, 470.0, (0.0, 0.0), SCREEN, 1.0), (780.0, 598.0));
+    }
+
+    #[test]
+    fn placement_scales_the_margin_and_survives_tiny_screens() {
+        assert_eq!(place(PopupPosition::TopRight, 100.0, 100.0, (0.0, 0.0), SCREEN, 2.0), (1796.0, 54.0));
+        let tiny = Area { left: 0.0, top: 0.0, right: 200.0, bottom: 200.0 };
+        assert_eq!(place(PopupPosition::BottomRight, 360.0, 470.0, (0.0, 0.0), tiny, 1.0), (12.0, 12.0));
+    }
+
+    #[test]
+    fn secrets_are_never_recorded_while_on_the_clipboard() {
+        assert_eq!(ignore_for(false, 30), Duration::from_secs(5));
+        assert!(ignore_for(true, 30) > Duration::from_secs(30), "outlives the auto-clear");
+        assert!(ignore_for(true, 0) >= Duration::from_secs(3600), "no auto-clear: ignored for a long time");
+    }
+
+    #[test]
+    fn text_and_image_hashes_never_collide() {
+        assert_ne!(content_hash("text/plain", b"abc"), content_hash("image/png", b"abc"));
+        assert_eq!(content_hash("text/plain", b"abc"), content_hash("text/plain;charset=utf-8", b"abc"));
     }
 }

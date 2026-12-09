@@ -1,6 +1,15 @@
 //! User settings, stored as JSON in `~/.config/pouch/settings.json`.
+//!
+//! Three processes write this file (the daemon never does): the Settings
+//! window, and the popup (last tab, skin tone). Every write happens under the
+//! data lock and only changes the fields the writer changed, so one never
+//! undoes the other.
+
+use std::io;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{paths, util};
 
@@ -60,13 +69,7 @@ pub struct CustomBackground {
 
 impl Default for CustomBackground {
     fn default() -> Self {
-        Self {
-            name: String::new(),
-            path: String::new(),
-            blur: 18.0,
-            dim: 0.35,
-            saturation: 1.0,
-        }
+        Self { name: String::new(), path: String::new(), blur: 18.0, dim: 0.35, saturation: 1.0 }
     }
 }
 
@@ -189,19 +192,47 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load() -> Self {
-        std::fs::read(paths::settings_file())
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
-            .map(|mut s| {
-                s.sanitize();
-                s
-            })
-            .unwrap_or_default()
+        Self::load_from(&paths::settings_file())
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        let json = serde_json::to_vec_pretty(self).unwrap_or_default();
-        util::atomic_write(&paths::settings_file(), &json)
+    pub fn load_from(path: &Path) -> Self {
+        match crate::store::read_json::<Settings>(path) {
+            crate::store::Loaded::Ok(mut s) => {
+                s.sanitize();
+                s
+            }
+            _ => Self::default(),
+        }
+    }
+
+    fn save_to(&self, path: &Path) -> io::Result<()> {
+        let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        util::atomic_write(path, &json)
+    }
+
+    /// Change the settings on disk under the data lock and return the result.
+    pub fn update(f: impl FnOnce(&mut Settings)) -> io::Result<Settings> {
+        util::with_lock(|| {
+            let path = paths::settings_file();
+            let mut s = Self::load_from(&path);
+            f(&mut s);
+            s.sanitize();
+            s.save_to(&path)?;
+            Ok(s)
+        })
+    }
+
+    /// Save the fields that differ between `base` (what this window loaded or
+    /// last saved) and `new` (what it has now) on top of what is on disk, so
+    /// changes another process made meanwhile survive. Returns what was saved.
+    pub fn save_changes(base: &Settings, new: &Settings) -> io::Result<Settings> {
+        util::with_lock(|| Self::save_changes_at(&paths::settings_file(), base, new))
+    }
+
+    pub fn save_changes_at(path: &Path, base: &Settings, new: &Settings) -> io::Result<Settings> {
+        let merged = merge(&Self::load_from(path), base, new);
+        merged.save_to(path)?;
+        Ok(merged)
     }
 
     pub fn sanitize(&mut self) {
@@ -216,6 +247,24 @@ impl Settings {
         self.global_blur_tint = self.global_blur_tint.clamp(0.0, 1.0);
         self.emoji_size = self.emoji_size.clamp(20.0, 56.0);
         self.emoji_skin_tone = self.emoji_skin_tone.min(5);
+        self.emoji_recent_count = self.emoji_recent_count.clamp(1, 64);
+        self.max_image_mb = self.max_image_mb.clamp(1.0, 200.0);
+        self.compositor_blur_size = self.compositor_blur_size.clamp(1, 40);
+        self.compositor_blur_passes = self.compositor_blur_passes.clamp(1, 6);
+        self.secret_clear_seconds = self.secret_clear_seconds.min(3600);
+        for b in &mut self.backgrounds {
+            b.blur = b.blur.clamp(0.0, 60.0);
+            b.dim = b.dim.clamp(0.0, 0.9);
+            b.saturation = b.saturation.clamp(0.0, 2.0);
+        }
+        let mut mods: Vec<String> = Vec::new();
+        for m in &self.hotkey_mods {
+            let m = m.trim().to_uppercase();
+            if !m.is_empty() && !mods.contains(&m) {
+                mods.push(m);
+            }
+        }
+        self.hotkey_mods = mods;
         if self.hotkey_key.trim().is_empty() {
             self.hotkey_key = "V".into();
         }
@@ -237,12 +286,108 @@ impl Settings {
 
     pub fn is_terminal(&self, class: &str) -> bool {
         let class = class.to_lowercase();
-        self.terminal_classes
-            .split_whitespace()
-            .any(|t| !t.is_empty() && class.contains(&t.to_lowercase()))
+        self.terminal_classes.split_whitespace().any(|t| !t.is_empty() && class.contains(&t.to_lowercase()))
     }
 
     pub fn active_bg(&self) -> Option<&CustomBackground> {
         self.backgrounds.get(self.active_background)
+    }
+}
+
+/// `disk` with every top-level field that differs between `base` and `new`
+/// taken from `new`.
+fn merge(disk: &Settings, base: &Settings, new: &Settings) -> Settings {
+    let (Ok(Value::Object(mut out)), Ok(Value::Object(base)), Ok(Value::Object(new))) =
+        (serde_json::to_value(disk), serde_json::to_value(base), serde_json::to_value(new))
+    else {
+        return new.clone();
+    };
+    for (key, value) in new {
+        if base.get(&key) != Some(&value) {
+            out.insert(key, value);
+        }
+    }
+    let mut merged: Settings = serde_json::from_value(Value::Object(out)).unwrap_or_else(|_| disk.clone());
+    merged.sanitize();
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::testing::TempDir;
+
+    #[test]
+    fn defaults_survive_a_round_trip_and_missing_fields_default() {
+        let s = Settings::default();
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        let partial: Settings = serde_json::from_str(r#"{"theme":"Light","unknown_field":1}"#).unwrap();
+        assert_eq!(partial.theme, Theme::Light);
+        assert_eq!(partial.popup_width, Settings::default().popup_width);
+    }
+
+    #[test]
+    fn sanitize_clamps_out_of_range_values() {
+        let mut s = Settings {
+            panel_opacity: 7.0,
+            font_scale: 0.1,
+            popup_width: 10_000.0,
+            emoji_skin_tone: 42,
+            hotkey_key: "  ".into(),
+            hotkey_mods: vec!["super".into(), "SUPER".into(), " ctrl ".into(), String::new()],
+            active_background: 3,
+            secret_clear_seconds: 1_000_000,
+            ..Settings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.panel_opacity, 1.0);
+        assert_eq!(s.font_scale, 0.75);
+        assert_eq!(s.popup_width, 900.0);
+        assert_eq!(s.emoji_skin_tone, 5);
+        assert_eq!(s.hotkey_key, "V");
+        assert_eq!(s.hotkey_mods, ["SUPER", "CTRL"]);
+        assert_eq!(s.active_background, 0);
+        assert_eq!(s.secret_clear_seconds, 3600);
+        assert_eq!(s.hotkey_string(), "SUPER + CTRL + V");
+    }
+
+    #[test]
+    fn terminal_classes_match_case_insensitively() {
+        let s = Settings::default();
+        assert!(s.is_terminal("kitty"));
+        assert!(s.is_terminal("com.mitchellh.ghostty"));
+        assert!(s.is_terminal("Alacritty"));
+        assert!(!s.is_terminal("firefox"));
+        assert!(!s.is_terminal(""));
+    }
+
+    #[test]
+    fn saving_changes_keeps_what_another_process_wrote() {
+        let dir = TempDir::new("settings");
+        let path = dir.path().join("settings.json");
+        // The Settings window opens.
+        let base = Settings::load_from(&path);
+        // Meanwhile the popup stores the last tab and a skin tone.
+        let mut popup = Settings::load_from(&path);
+        popup.last_tab = Tab::Emoji;
+        popup.emoji_skin_tone = 3;
+        Settings::save_changes_at(&path, &Settings::load_from(&path), &popup).unwrap();
+        // Now the Settings window saves its own change.
+        let mut mine = base.clone();
+        mine.theme = Theme::Light;
+        let saved = Settings::save_changes_at(&path, &base, &mine).unwrap();
+        assert_eq!(saved.theme, Theme::Light);
+        assert_eq!(saved.last_tab, Tab::Emoji);
+        assert_eq!(saved.emoji_skin_tone, 3);
+        assert_eq!(Settings::load_from(&path), saved);
+    }
+
+    #[test]
+    fn a_damaged_settings_file_reads_as_defaults() {
+        let dir = TempDir::new("settings-bad");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, b"[1,2").unwrap();
+        assert_eq!(Settings::load_from(&path), Settings::default());
     }
 }

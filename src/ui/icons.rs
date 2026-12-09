@@ -45,12 +45,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         p.add(Shape::line(pts.iter().map(|(x, y)| at(*x, *y)).collect(), stroke));
     };
     let rrect = |x0: f32, y0: f32, x1: f32, y1: f32, r: f32| {
-        p.rect_stroke(
-            Rect::from_min_max(at(x0, y0), at(x1, y1)),
-            (r * u) as u8,
-            stroke,
-            StrokeKind::Middle,
-        );
+        p.rect_stroke(Rect::from_min_max(at(x0, y0), at(x1, y1)), (r * u) as u8, stroke, StrokeKind::Middle);
     };
     let circle = |x: f32, y: f32, r: f32| {
         p.circle_stroke(at(x, y), r * u, stroke);
@@ -98,10 +93,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             circle(10.0, 10.0, 7.5);
             dot(7.4, 8.3, 0.9);
             dot(12.6, 8.3, 0.9);
-            p.add(Shape::line(
-                arc(at(10.0, 10.0), 4.2 * u, 0.6, std::f32::consts::PI - 0.6, 10),
-                stroke,
-            ));
+            p.add(Shape::line(arc(at(10.0, 10.0), 4.2 * u, 0.6, std::f32::consts::PI - 0.6, 10), stroke));
         }
         Icon::Image => {
             rrect(3.0, 4.5, 17.0, 15.5, 2.0);
@@ -162,10 +154,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             dot(15.0, 10.0, 1.2);
         }
         Icon::Palette => {
-            p.add(Shape::line(
-                arc(at(10.0, 10.0), 7.5 * u, 0.9, std::f32::consts::TAU + 0.35, 28),
-                stroke,
-            ));
+            p.add(Shape::line(arc(at(10.0, 10.0), 7.5 * u, 0.9, std::f32::consts::TAU + 0.35, 28), stroke));
             line(&[(14.8, 15.8), (13.2, 13.6), (15.2, 12.0), (17.4, 12.8)]);
             dot(7.0, 8.0, 1.0);
             dot(10.5, 6.2, 1.0);
@@ -219,11 +208,16 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Coffee => {
             // Cup with handle, saucer and steam.
-            line(&[(3.5, 8.5), (14.0, 8.5), (13.2, 15.0), (11.5, 16.5), (6.0, 16.5), (4.3, 15.0), (3.5, 8.5)]);
-            p.add(Shape::line(
-                arc(at(14.6, 11.2), 2.3 * u, -1.75, 1.75, 10),
-                stroke,
-            ));
+            line(&[
+                (3.5, 8.5),
+                (14.0, 8.5),
+                (13.2, 15.0),
+                (11.5, 16.5),
+                (6.0, 16.5),
+                (4.3, 15.0),
+                (3.5, 8.5),
+            ]);
+            p.add(Shape::line(arc(at(14.6, 11.2), 2.3 * u, -1.75, 1.75, 10), stroke));
             line(&[(2.5, 18.5), (15.0, 18.5)]);
             line(&[(6.5, 6.5), (7.3, 5.0), (6.5, 3.5)]);
             line(&[(10.0, 6.5), (10.8, 5.0), (10.0, 3.5)]);
@@ -258,11 +252,7 @@ pub fn icon_button(
         ui.painter().rect_filled(rect, 4, hover_fill);
     }
     let icon_rect = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
-    let c = if resp.is_pointer_button_down_on() {
-        crate::ui::with_alpha(color, 0.65)
-    } else {
-        color
-    };
+    let c = if resp.is_pointer_button_down_on() { crate::ui::with_alpha(color, 0.65) } else { color };
     paint(ui.painter(), icon_rect, icon, c);
     resp
 }

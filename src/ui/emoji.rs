@@ -103,10 +103,8 @@ impl EmojiRenderer {
         let buf = image::RgbaImage::from_raw(w, h, rgba)?;
         // Fit into a square texture, preserving aspect.
         let scale = TEX_SIZE as f32 / w.max(h) as f32;
-        let (nw, nh) = (
-            ((w as f32 * scale).round() as u32).max(1),
-            ((h as f32 * scale).round() as u32).max(1),
-        );
+        let (nw, nh) =
+            (((w as f32 * scale).round() as u32).max(1), ((h as f32 * scale).round() as u32).max(1));
         let small = image::imageops::resize(&buf, nw, nh, image::imageops::FilterType::Triangle);
         let mut square = image::RgbaImage::new(TEX_SIZE, TEX_SIZE);
         image::imageops::overlay(
@@ -115,13 +113,11 @@ impl EmojiRenderer {
             ((TEX_SIZE - nw) / 2) as i64,
             ((TEX_SIZE - nh) / 2) as i64,
         );
-        Some(ColorImage::from_rgba_unmultiplied(
-            [TEX_SIZE as usize, TEX_SIZE as usize],
-            square.as_raw(),
-        ))
+        Some(ColorImage::from_rgba_unmultiplied([TEX_SIZE as usize, TEX_SIZE as usize], square.as_raw()))
     }
 }
 
+#[derive(Clone)]
 pub struct Category {
     pub group: Group,
     pub label: &'static str,
@@ -161,9 +157,7 @@ pub fn with_tone(e: &'static emojis::Emoji, tone: usize) -> &'static str {
     if tone == 0 {
         return e.as_str();
     }
-    e.with_skin_tone(TONES[tone.min(5)])
-        .map(|x| x.as_str())
-        .unwrap_or(e.as_str())
+    e.with_skin_tone(TONES[tone.min(5)]).map(|x| x.as_str()).unwrap_or(e.as_str())
 }
 
 pub fn matches(e: &emojis::Emoji, query: &str) -> bool {
@@ -172,4 +166,36 @@ pub fn matches(e: &emojis::Emoji, query: &str) -> bool {
         return true;
     }
     e.name().to_lowercase().contains(&q) || e.shortcodes().any(|s| s.contains(&q))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_matches_names_and_shortcodes() {
+        let thumbs = emojis::get("👍").unwrap();
+        assert!(matches(thumbs, "thumbs"));
+        assert!(matches(thumbs, "  THUMBS up "));
+        assert!(matches(thumbs, "+1"));
+        assert!(matches(thumbs, ""));
+        assert!(!matches(thumbs, "pizza"));
+    }
+
+    #[test]
+    fn skin_tones_apply_only_where_supported() {
+        let hand = emojis::get("✋").unwrap();
+        assert_eq!(with_tone(hand, 0), "✋");
+        assert_eq!(with_tone(hand, 5), "✋🏿");
+        assert_eq!(with_tone(hand, 99), "✋🏿", "out-of-range tones clamp");
+        let pizza = emojis::get("🍕").unwrap();
+        assert_eq!(with_tone(pizza, 3), "🍕");
+    }
+
+    #[test]
+    fn every_group_has_a_category() {
+        let cats = categories();
+        assert_eq!(cats.len(), Group::iter().count());
+        assert!(cats.iter().all(|c| !c.label.is_empty() && !c.icon.is_empty()));
+    }
 }

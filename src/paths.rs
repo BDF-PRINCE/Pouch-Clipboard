@@ -10,14 +10,16 @@
 use std::fs;
 use std::path::PathBuf;
 
+/// Create `dir` if needed, private to the user (0700 on Unix).
 fn ensure(dir: PathBuf) -> PathBuf {
     if !dir.exists() {
-        let _ = fs::create_dir_all(&dir);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
         }
+        #[cfg(not(unix))]
+        let _ = fs::create_dir_all(&dir);
     }
     dir
 }
@@ -91,6 +93,9 @@ pub fn settings_pid_file() -> PathBuf {
 }
 pub fn snapshot_file() -> PathBuf {
     runtime_dir().join("backdrop.png")
+}
+pub fn blur_restore_file() -> PathBuf {
+    runtime_dir().join("blur-restore")
 }
 pub fn follow_mouse_file() -> PathBuf {
     runtime_dir().join("follow-mouse-restore")

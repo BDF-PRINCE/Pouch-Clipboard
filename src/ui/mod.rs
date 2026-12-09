@@ -6,8 +6,8 @@ pub mod settings;
 use std::sync::Arc;
 
 use egui::{
-    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, Style,
-    TextStyle, Visuals,
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, Style, TextStyle,
+    Visuals,
 };
 
 use crate::config::{Settings, Theme};
@@ -99,11 +99,7 @@ impl Palette {
 
 pub fn darken(c: Color32, f: f32) -> Color32 {
     let k = 1.0 - f;
-    Color32::from_rgb(
-        (c.r() as f32 * k) as u8,
-        (c.g() as f32 * k) as u8,
-        (c.b() as f32 * k) as u8,
-    )
+    Color32::from_rgb((c.r() as f32 * k) as u8, (c.g() as f32 * k) as u8, (c.b() as f32 * k) as u8)
 }
 
 pub fn with_alpha(c: Color32, a: f32) -> Color32 {
@@ -142,11 +138,11 @@ fn load_first(paths: &[&str]) -> Option<Vec<u8>> {
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let mut prop = Vec::new();
-    if let Some(data) = load_first(&SANS) {
+    if let Some(data) = load_first(SANS) {
         fonts.font_data.insert("sans".into(), Arc::new(FontData::from_owned(data)));
         prop.push("sans".to_string());
     }
-    let medium = if let Some(data) = load_first(&SANS_MEDIUM) {
+    let medium = if let Some(data) = load_first(SANS_MEDIUM) {
         fonts.font_data.insert("sans-medium".into(), Arc::new(FontData::from_owned(data)));
         "sans-medium".to_string()
     } else {
@@ -268,14 +264,14 @@ pub fn apply_style(ctx: &egui::Context, p: &Palette, s: &Settings) {
 }
 
 /// Load an RGBA image into a texture.
-pub fn texture_from_rgba(
-    ctx: &egui::Context,
-    name: &str,
-    img: &image::RgbaImage,
-) -> egui::TextureHandle {
-    let ci = egui::ColorImage::from_rgba_unmultiplied(
-        [img.width() as usize, img.height() as usize],
-        img.as_raw(),
-    );
+pub fn texture_from_rgba(ctx: &egui::Context, name: &str, img: &image::RgbaImage) -> egui::TextureHandle {
+    let ci =
+        egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
     ctx.load_texture(name, ci, egui::TextureOptions::LINEAR)
+}
+
+/// The app icon for window title bars and task switchers.
+pub fn window_icon() -> egui::IconData {
+    let img = crate::brand::app_icon(64).unwrap_or_else(|| image::RgbaImage::new(1, 1));
+    egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
 }

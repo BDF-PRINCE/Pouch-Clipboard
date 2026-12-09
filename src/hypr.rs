@@ -21,11 +21,7 @@ pub const SETTINGS_CLASS: &str = "pouch-settings";
 pub fn available() -> bool {
     cfg!(unix)
         && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-        && Command::new("hyprctl")
-            .arg("version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        && Command::new("hyprctl").arg("version").output().map(|o| o.status.success()).unwrap_or(false)
 }
 
 /// Wrap any string as a Lua long-bracket literal (no escaping needed).
@@ -46,11 +42,7 @@ pub fn sh_quote(s: &str) -> String {
 }
 
 pub fn eval(code: &str) -> Result<String, String> {
-    let out = Command::new("hyprctl")
-        .arg("eval")
-        .arg(code)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let out = Command::new("hyprctl").arg("eval").arg(code).output().map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text.to_lowercase().starts_with("error") || !out.status.success() {
         Err(text)
@@ -133,7 +125,11 @@ pub fn conflicting_binds(mods: &[String], key: &str) -> Vec<String> {
         .map(|b| {
             let arg = b["arg"].as_str().unwrap_or("");
             let disp = b["dispatcher"].as_str().unwrap_or("");
-            if arg.is_empty() { disp.to_string() } else { format!("{disp} {arg}") }
+            if arg.is_empty() {
+                disp.to_string()
+            } else {
+                format!("{disp} {arg}")
+            }
         })
         .filter(|s| !s.contains("pouch"))
         .collect()
@@ -154,15 +150,14 @@ fn modmask(mods: &[String]) -> i64 {
 }
 
 /// Register Pouch's window rules and activation bind with the running Hyprland.
-pub fn apply(settings: &Settings, exe: &str, prev_combo: Option<&str>) -> Vec<String> {
+///
+/// Binds Pouch takes over aren't restored here: the user's own binds come back
+/// when Hyprland reloads its config.
+pub fn apply(settings: &Settings, exe: &str) -> Vec<String> {
     let mut errors = Vec::new();
-    let live_blur = settings.background == BackgroundMode::GlobalBlur
-        && settings.blur_engine == BlurEngine::Compositor;
-    let anim = if settings.open_animation {
-        "animation = \"popin 90%\","
-    } else {
-        "no_anim = true,"
-    };
+    let live_blur =
+        settings.background == BackgroundMode::GlobalBlur && settings.blur_engine == BlurEngine::Compositor;
+    let anim = if settings.open_animation { "animation = \"popin 90%\"," } else { "no_anim = true," };
     let rules = format!(
         r#"
 local function reset(name)
@@ -206,12 +201,6 @@ _G.__pouch_rule_settings = hl.window_rule({{
     let mut bind = String::from(
         "if _G.__pouch_bind then pcall(function() _G.__pouch_bind:remove() end) _G.__pouch_bind = nil end\n",
     );
-    if let Some(prev) = prev_combo {
-        if prev != combo && settings.take_over_hotkey {
-            // nothing to restore: the user's own binds come back on config reload
-            let _ = prev;
-        }
-    }
     if settings.bind_hotkey {
         if settings.take_over_hotkey {
             bind.push_str(&format!("pcall(hl.unbind, {})\n", lua_str(&combo)));
@@ -257,24 +246,15 @@ pub fn set_focus_mode(follow_mouse: i64, float_switch: i64) {
 }
 
 pub fn set_blur(size: i64, passes: i64) {
-    let _ = eval(&format!(
-        "hl.config({{ decoration = {{ blur = {{ size = {size}, passes = {passes} }} }} }})"
-    ));
+    let _ =
+        eval(&format!("hl.config({{ decoration = {{ blur = {{ size = {size}, passes = {passes} }} }} }})"));
 }
 
 /// Launch a command through Hyprland so the window rules (position, size) apply
 /// from the very first frame.
 pub fn exec_with_rules(cmd: &str, rules: &[(&str, String)]) -> Result<(), String> {
-    let table: Vec<String> = rules
-        .iter()
-        .map(|(k, v)| format!("{k} = {}", lua_str(v)))
-        .collect();
-    eval(&format!(
-        "hl.exec_cmd({}, {{ {} }})",
-        lua_str(cmd),
-        table.join(", ")
-    ))
-    .map(|_| ())
+    let table: Vec<String> = rules.iter().map(|(k, v)| format!("{k} = {}", lua_str(v))).collect();
+    eval(&format!("hl.exec_cmd({}, {{ {} }})", lua_str(cmd), table.join(", "))).map(|_| ())
 }
 
 pub fn send_shortcut(mods: &str, key: &str, window_address: &str) -> Result<(), String> {
@@ -288,10 +268,8 @@ pub fn send_shortcut(mods: &str, key: &str, window_address: &str) -> Result<(), 
 }
 
 pub fn focus_class(class: &str) {
-    let _ = eval(&format!(
-        "hl.dispatch(hl.dsp.focus({{ window = {} }}))",
-        lua_str(&format!("class:^{class}$"))
-    ));
+    let _ =
+        eval(&format!("hl.dispatch(hl.dsp.focus({{ window = {} }}))", lua_str(&format!("class:^{class}$"))));
 }
 
 #[cfg(unix)]
@@ -328,4 +306,41 @@ pub fn autostart_snippet(exe: &str) -> String {
         "-- Added by Pouch Clipboard (Settings > Startup). Delete this file to undo.\nhl.on(\"hyprland.start\", function()\n  hl.exec_cmd({})\nend)\n",
         lua_str(&format!("{} daemon", sh_quote(exe)))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lua_strings_can_hold_anything() {
+        assert_eq!(lua_str("abc"), "[=[abc]=]");
+        assert_eq!(lua_str("a]=]b"), "[==[a]=]b]==]");
+        assert_eq!(lua_str("]=]]==]"), "[===[]=]]==]]===]");
+        assert_eq!(lua_str(""), "[=[]=]");
+    }
+
+    #[test]
+    fn shell_quoting_survives_quotes_and_spaces() {
+        assert_eq!(sh_quote("/opt/My Apps/pouch"), "'/opt/My Apps/pouch'");
+        assert_eq!(sh_quote("it's"), r"'it'\''s'");
+        assert_eq!(sh_quote("$(rm -rf ~)"), "'$(rm -rf ~)'");
+    }
+
+    #[test]
+    fn modifier_masks_match_hyprland() {
+        let m = |v: &[&str]| modmask(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(m(&["SUPER"]), 64);
+        assert_eq!(m(&["super", "shift"]), 65);
+        assert_eq!(m(&["CTRL", "ALT"]), 12);
+        assert_eq!(m(&["WIN", "META"]), 64);
+        assert_eq!(m(&["HYPER"]), 0);
+    }
+
+    #[test]
+    fn autostart_snippet_quotes_the_path() {
+        let s = autostart_snippet("/home/me/My Apps/pouch");
+        assert!(s.contains("'/home/me/My Apps/pouch' daemon"));
+        assert!(s.starts_with("-- Added by Pouch"));
+    }
 }

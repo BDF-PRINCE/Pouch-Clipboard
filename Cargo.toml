@@ -1,7 +1,10 @@
 [package]
 name = "pouch"
-version = "0.1.0"
+version = "0.1.5"
 edition = "2021"
+rust-version = "1.95"
+license-file = "LICENSE"
+repository = "https://github.com/BDF-PRINCE/Pouch-Clipboard"
 description = "Pouch Clipboard - a Windows 11 style clipboard manager for Linux (Hyprland/Wayland) and Windows"
 
 [dependencies]

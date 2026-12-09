@@ -3,29 +3,24 @@
 use std::io::Cursor;
 use std::time::Duration;
 
+use crate::win::wide;
 use arboard::{Clipboard, ImageData, SetExtWindows};
 use windows_sys::Win32::System::DataExchange::{
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW,
 };
+
+/// Longest text Pouch records; see the Linux module.
+pub const MAX_TEXT_BYTES: u64 = 32 * 1024 * 1024;
 
 pub enum Content {
     Text(String),
     Image { mime: String, data: Vec<u8> },
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 /// Password managers (and Pouch's own secret copies) mark their content with
 /// these formats so clipboard managers leave it alone.
 fn marked_private() -> bool {
-    [
-        "ExcludeClipboardContentFromMonitorProcessing",
-        "Clipboard Viewer Ignore",
-    ]
-    .iter()
-    .any(|name| unsafe {
+    ["ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore"].iter().any(|name| unsafe {
         let fmt = RegisterClipboardFormatW(wide(name).as_ptr());
         fmt != 0 && IsClipboardFormatAvailable(fmt) != 0
     })
@@ -41,6 +36,9 @@ fn encode_png(img: &ImageData) -> Option<Vec<u8>> {
 fn read_any(max_image_bytes: u64, want_images: bool) -> Option<Content> {
     let mut cb = Clipboard::new().ok()?;
     if let Ok(text) = cb.get_text() {
+        if text.len() as u64 > crate::clip::MAX_TEXT_BYTES {
+            return None;
+        }
         return Some(Content::Text(text));
     }
     if want_images {

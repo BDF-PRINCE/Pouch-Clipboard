@@ -1,9 +1,11 @@
 # Pouch Clipboard
 
-A clipboard manager for Linux in the style of the Windows 11 <kbd>Win</kbd>+<kbd>V</kbd> panel, written in Rust.
+[![CI](https://github.com/BDF-PRINCE/Pouch-Clipboard/actions/workflows/ci.yml/badge.svg)](https://github.com/BDF-PRINCE/Pouch-Clipboard/actions/workflows/ci.yml)
+
+A clipboard manager for Linux and Windows in the style of the Windows 11 <kbd>Win</kbd>+<kbd>V</kbd> panel, written in Rust.
 Press <kbd>Super</kbd>+<kbd>V</kbd> to open a small panel at your cursor with three tabs:
 
-- **Clipboard**: your copy history, text (no length limit) and images/GIFs. Click an item to paste it.
+- **Clipboard**: your copy history, text (up to 32 MB per item) and images/GIFs. Click an item to paste it.
   Right-click: *Copy*, *Move to secret*, *Remove*.
 - **Secret**: items locked with their own password. Only the title is shown. Click one and enter its password to copy it.
   Right-click: *Move to clipboard* (asks for the password) or *Delete* (asks you to confirm).
@@ -11,9 +13,15 @@ Press <kbd>Super</kbd>+<kbd>V</kbd> to open a small panel at your cursor with th
 
 There's also a Settings window (gear icon) and a tray icon.
 
-> **Status: 0.1.0, early.** Pouch works only on **Hyprland (Wayland) with a Lua config** (`~/.config/hypr/hyprland.lua`).
-> It was built and tested on Hyprland 0.57.2 (CachyOS). Other compositors, X11, GNOME, KDE and Windows are **not supported**:
-> the hotkey, window placement, blur and auto-paste all go through `hyprctl`.
+> **Status: 0.1.5, early.** Where Pouch runs:
+>
+> | Platform | Support |
+> |---|---|
+> | **Hyprland (Wayland) with a Lua config** (`~/.config/hypr/hyprland.lua`) | Full. Built and tested on Hyprland 0.57.2 (CachyOS). |
+> | **Windows 10 / 11** | Full, as a single portable `.exe` (see [Windows](#windows)). Live blur needs Windows 11. |
+> | Other Wayland compositors (KDE, Sway, ...) | History, secrets and emoji work. You bind the shortcut yourself (`pouch toggle`); popup placement, auto-paste and blur tuning are Hyprland-only. |
+> | X11, GNOME (no wlr data-control) | Not supported. |
+>
 > There are no prebuilt downloads yet, so you build it from source (instructions below).
 
 ---
@@ -83,7 +91,7 @@ The daemon records the clipboard, registers <kbd>Super</kbd>+<kbd>V</kbd> with H
 - adds the line `require("config/pouch")` to the end of `~/.config/hypr/hyprland.lua`
 - saves a backup of your config first, as `hyprland.lua.pouch-backup`
 
-Turning the switch off removes both again.
+Turning the switch off removes both again (with another backup first). Both files are written atomically, so a crash can't leave your config half-written.
 
 **Option B (by hand):** add this to `~/.config/hypr/hyprland.lua`:
 
@@ -146,12 +154,17 @@ Settings save automatically. The sections are:
 ## Secrets: how they're protected (and what to know)
 
 - Each secret is encrypted with **its own password** using Argon2id (64 MiB, 3 passes) and XChaCha20-Poly1305. The password is never stored.
-- Titles are 1–32 characters. Passwords are up to 16 characters and you type them twice.
+- Titles are 1–32 characters. Passwords can be up to 128 characters (long passphrases are welcome) and you type them twice.
 - **There is no password recovery.** If you forget a secret's password, that secret can't be opened by anyone, including you.
 - When you unlock a secret, it's copied with a "sensitive" hint and **cleared from the clipboard after 30 seconds** (unless you copied something else first). You can change the time in Settings.
+- An unlocked secret is **never written to Pouch's own history**, even with "Hide from other clipboard managers" turned off. (That setting only controls the hint other managers see.)
 - Vault writes are atomic, and the previous version is kept as `secrets.json.bak`. A crash or restart can't leave a half-written vault.
+  If `secrets.json` is ever damaged, Pouch restores the backup and keeps the damaged file as `secrets.json.corrupt-<time>`. If neither can be read, Pouch refuses to write rather than replace them.
+- The key-derivation settings stored with each secret are checked before use, so a tampered vault file can't make Pouch use gigabytes of memory.
+- Moving an image to Secret overwrites the original image file before deleting it. On copy-on-write filesystems (btrfs, the CachyOS default; ZFS) and SSDs the old blocks may survive, so treat that as best effort.
 
 **The normal Clipboard history is *not* encrypted.** It's stored as plain files that only your user can read (folder mode `0700`). Don't keep anything sensitive there: move it to Secret, or remove it.
+If `history.json` is ever damaged, Pouch keeps it as `history.json.corrupt-<time>` and starts a fresh history instead of overwriting it.
 
 ---
 
@@ -176,7 +189,7 @@ pouch quit
 rm ~/.local/bin/pouch
 ```
 
-If you turned on autostart, turn it off in Settings first. Or remove it by hand: delete `~/.config/hypr/config/pouch.lua` and the `require("config/pouch")` line in `hyprland.lua`.
+If you turned on autostart, turn it off in Settings first. If you set Hyprland's blur strength from Pouch, `pouch quit` puts your own values back. Or remove it by hand: delete `~/.config/hypr/config/pouch.lua` and the `require("config/pouch")` line in `hyprland.lua`.
 
 To also delete all data, **including secrets, permanently**:
 
@@ -225,6 +238,10 @@ clipboard history while it runs (change it in Settings > Shortcuts). Live blur
 uses Windows 11 acrylic; on Windows 10 pick *Snapshot*. Data lives in
 `%APPDATA%\pouch`. Settings > Startup & data adds Pouch to your startup apps.
 
+To build it yourself on Windows, install Rust and run `cargo build --release`
+(the result is `target\release\pouch.exe`). From Linux, use the Docker
+script below.
+
 ## Building the release files
 
 ```bash
@@ -233,3 +250,30 @@ packaging/build-windows.sh    # dist/Pouch-<version>-x86_64.exe (MinGW-w64, buil
 ```
 
 The AppImage script needs `appimagetool` (or `APPIMAGETOOL=/path/to/it`).
+
+## Development
+
+Pouch needs Rust 1.95 or newer.
+
+```bash
+cargo test                                 # unit and integration tests
+cargo clippy --all-targets -- -D warnings  # lints (CI fails on any warning)
+cargo fmt                                  # formatting (settings in rustfmt.toml)
+```
+
+CI runs all three on Linux and Windows for every push and pull request.
+
+How the code is laid out:
+
+| Path | What it does |
+|---|---|
+| `src/daemon.rs` | the background service: clipboard watcher, IPC server, popup placement, auto-paste |
+| `src/ipc.rs` | the JSON-lines protocol between the windows and the service |
+| `src/store.rs` | history and vault files (atomic writes, backups, damaged-file handling) |
+| `src/crypto.rs` | sealing and opening secrets (Argon2id + XChaCha20-Poly1305) |
+| `src/config.rs` | settings, with merge-on-save so the windows never undo each other |
+| `src/clip.rs`, `src/clip_win.rs` | reading and writing the clipboard on Wayland / Windows |
+| `src/hypr.rs` | Hyprland integration through `hyprctl eval` |
+| `src/win.rs`, `src/tray_win.rs` | Win32: hotkey hook, focus, placement, acrylic, tray |
+| `src/ui/popup/` | the popup, one file per tab plus dialogs and actions |
+| `src/ui/settings/` | the Settings window, grouped by page |

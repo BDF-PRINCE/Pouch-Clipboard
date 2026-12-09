@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -25,9 +25,8 @@ use windows_sys::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, GetExitCodeProcess, OpenProcess,
-    QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    AttachThreadInput, GetCurrentThreadId, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
+    TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::HiDpi::{
@@ -35,21 +34,20 @@ use windows_sys::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
+    VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, DispatchMessageW, EnumWindows,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, ASFW_ANY, HC_ACTION, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-    SWP_NOACTIVATE, SW_RESTORE, SW_SHOWNORMAL, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, DispatchMessageW, EnumWindows, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, ASFW_ANY, HC_ACTION,
+    HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, SWP_NOACTIVATE, SW_RESTORE, SW_SHOWNORMAL,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::config::{PopupPosition, Settings};
-use crate::daemon::Geometry;
+use crate::config::Settings;
+use crate::daemon::{place, Area, Geometry};
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -191,12 +189,8 @@ pub fn send_paste() {
             },
         }
     }
-    let inputs = [
-        key(VK_CONTROL, false),
-        key(b'V' as u16, false),
-        key(b'V' as u16, true),
-        key(VK_CONTROL, true),
-    ];
+    let inputs =
+        [key(VK_CONTROL, false), key(b'V' as u16, false), key(b'V' as u16, true), key(VK_CONTROL, true)];
     unsafe {
         SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
     }
@@ -220,24 +214,16 @@ pub fn popup_geometry(settings: &Settings) -> Geometry {
         let scale = (dx.max(96) as f64) / 96.0;
 
         let (w, h) = (settings.popup_width as f64, settings.popup_height as f64);
-        let (pw, ph) = (w * scale, h * scale);
         let work = info.rcWork;
-        let margin = 12.0 * scale;
-        let left = work.left as f64 + margin;
-        let top = work.top as f64 + margin;
-        let right = work.right as f64 - margin;
-        let bottom = work.bottom as f64 - margin;
-        let (cx, cy) = (cur.x as f64, cur.y as f64);
-        let (mut x, mut y) = match settings.position {
-            PopupPosition::Cursor => (cx - pw / 2.0, cy - ph / 2.0),
-            PopupPosition::Center => ((left + right - pw) / 2.0, (top + bottom - ph) / 2.0),
-            PopupPosition::BottomRight => (right - pw, bottom - ph),
-            PopupPosition::BottomCenter => ((left + right - pw) / 2.0, bottom - ph),
-            PopupPosition::TopRight => (right - pw, top),
+        let area = Area {
+            left: work.left as f64,
+            top: work.top as f64,
+            right: work.right as f64,
+            bottom: work.bottom as f64,
         };
-        x = x.clamp(left, (right - pw).max(left));
-        y = y.clamp(top, (bottom - ph).max(top));
-        Geometry { x: x.round(), y: y.round(), w, h, snapshot: false, scale }
+        let cursor = (cur.x as f64, cur.y as f64);
+        let (x, y) = place(settings.position, w * scale, h * scale, cursor, area, scale);
+        Geometry { x, y, w, h, snapshot: false, scale }
     }
 }
 
@@ -285,7 +271,8 @@ pub fn capture(x: i32, y: i32, w: i32, h: i32) -> Option<image::RgbaImage> {
             let old = SelectObject(mem, bmp);
             if BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT) != 0 {
                 let bgra = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
-                let rgba: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+                let rgba: Vec<u8> =
+                    bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
                 out = image::RgbaImage::from_raw(w as u32, h as u32, rgba);
             }
             SelectObject(mem, old);
@@ -514,7 +501,11 @@ pub fn set_autostart(on: bool, exe: &str) -> Result<(), String> {
             )
         } else {
             let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), wide(RUN_VALUE).as_ptr());
-            if r == 2 { 0 } else { r } // ERROR_FILE_NOT_FOUND: already off
+            if r == 2 {
+                0
+            } else {
+                r
+            } // ERROR_FILE_NOT_FOUND: already off
         }
     };
     if status == 0 {
@@ -523,6 +514,3 @@ pub fn set_autostart(on: bool, exe: &str) -> Result<(), String> {
         Err(format!("registry error {status}"))
     }
 }
-
-#[allow(dead_code)]
-fn _rect(_: RECT) {}
