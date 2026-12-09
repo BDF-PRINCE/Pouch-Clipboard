@@ -29,15 +29,27 @@ impl Popup {
                 bottom: PAD as i8,
             });
             frame.show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
+                // Cards add their own gap so it can fold away with them.
+                ui.spacing_mut().item_spacing.y = 0.0;
                 for (i, e) in history.entries.iter().enumerate() {
-                    self.entry_card(ui, e, self.selected == Some(i));
+                    self.entry_card(ui, e, i);
                 }
             });
         });
     }
 
-    pub(super) fn entry_card(&mut self, ui: &mut Ui, e: &Entry, selected: bool) {
+    /// The text preview of an entry, laid out once and kept.
+    fn preview_galley(&mut self, ui: &Ui, e: &Entry, text: &str, width: f32) -> Arc<Galley> {
+        if let Some(g) = self.galleys.get(&e.id) {
+            return Arc::clone(g);
+        }
+        let g = ui.painter().layout_job(self.preview_job(text, width));
+        self.galleys.insert(e.id.clone(), Arc::clone(&g));
+        g
+    }
+
+    pub(super) fn entry_card(&mut self, ui: &mut Ui, e: &Entry, i: usize) {
+        let selected = self.selected == Some(i);
         let fs = self.settings.font_scale;
         let width = ui.available_width();
         let text_x = PAD + 28.0 + 12.0;
@@ -49,10 +61,7 @@ impl Popup {
             *h
         } else {
             let body_h = match &e.kind {
-                EntryKind::Text { text } => {
-                    let g = ui.painter().layout_job(self.preview_job(text, text_w));
-                    g.size().y
-                }
+                EntryKind::Text { text } => self.preview_galley(ui, e, text, text_w).size().y,
                 EntryKind::Image { width, height, .. } => {
                     image_display_size(vec2(*width as f32, *height as f32), text_w).y
                 }
@@ -62,63 +71,102 @@ impl Popup {
             h
         };
 
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-        if !ui.is_rect_visible(rect) {
+        let ctx = ui.ctx().clone();
+        let m = self.card_motion(&ctx, &e.id, i);
+        let leaving = self.is_leaving(&e.id);
+        let sense = if leaving { Sense::hover() } else { Sense::click() };
+        let (slot, resp) = ui.allocate_exact_size(vec2(width, height * m.size), sense);
+        ui.add_space(GAP * m.size);
+        let rect = Rect::from_min_size(slot.min, vec2(width, height));
+        if selected && self.scroll_to_selected {
+            ui.scroll_to_rect(rect, None);
+            self.scroll_to_selected = false;
+        }
+        if !ui.is_rect_visible(slot) || m.size <= 0.001 {
             return;
-        }
-        let pal = self.pal;
-        let fill = if resp.is_pointer_button_down_on() {
-            pal.card_press
-        } else if resp.hovered() || resp.context_menu_opened() {
-            pal.card_hover
-        } else {
-            pal.card
-        };
-        let p = ui.painter().clone();
-        p.rect_filled(rect, 6, fill);
-        p.rect_stroke(rect, 6, Stroke::new(1.0, pal.stroke), StrokeKind::Inside);
-        if selected {
-            p.rect_stroke(rect.expand(1.0), 7, Stroke::new(2.0, pal.text), StrokeKind::Outside);
-        }
-
-        // Kind icon
-        let icon_rect = Rect::from_min_size(rect.min + vec2(PAD, 11.0), vec2(28.0, 28.0));
-        p.rect_filled(icon_rect, 6, pal.subtle_hover);
-        let kind_icon = if e.is_image() { Icon::Image } else { Icon::Text };
-        icons::paint(&p, icon_rect.shrink(6.0), kind_icon, pal.text2);
-
-        let body_top = rect.top() + 11.0;
-        let mut y = body_top;
-        match &e.kind {
-            EntryKind::Text { text } => {
-                let g = p.layout_job(self.preview_job(text, text_w));
-                let gh = g.size().y;
-                p.galley(pos2(rect.left() + text_x, y), g, pal.text);
-                y += gh;
-            }
-            EntryKind::Image { width, height, mime, .. } => {
-                let size = image_display_size(vec2(*width as f32, *height as f32), text_w);
-                let r = Rect::from_min_size(pos2(rect.left() + text_x, y), size);
-                self.paint_thumb(ui, e, r, mime == "image/gif");
-                y += size.y;
-            }
-        }
-        if self.settings.show_timestamps {
-            let g = p.layout_no_wrap(util::relative_time(e.created), regular(11.5 * fs), pal.text3);
-            p.galley(pos2(rect.left() + text_x, y + 4.0), g, pal.text3);
         }
 
         // "…" button (Windows shows it on hover) opens the same menu.
         let more_rect = Rect::from_min_size(pos2(rect.right() - 32.0, rect.top() + 8.0), vec2(26.0, 26.0));
-        let more = ui.interact(more_rect, ui.scope_id().with(("more", &e.id)), Sense::click());
-        if resp.hovered()
-            || more.hovered()
-            || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&more))
-        {
-            if more.hovered() {
-                p.rect_filled(more_rect, 4, pal.subtle_hover);
+        let more = ui.interact(more_rect, ui.scope_id().with(("more", &e.id)), sense);
+        let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&more))
+            || resp.context_menu_opened();
+
+        let id = resp.id;
+        let hot = !leaving && (resp.hovered() || more.hovered() || menu_open);
+        let hover = motion::hover(&ctx, id.with("hover"), hot);
+        let press = motion::hover(&ctx, id.with("press"), resp.is_pointer_button_down_on());
+        let sel = motion::presence(&ctx, id.with("sel"), selected, motion::FAST);
+        let more_hover = motion::hover(&ctx, id.with("more"), more.hovered());
+
+        let mut card = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        card.multiply_opacity(m.opacity());
+        let lift = (1.0 - m.enter) * 16.0;
+        let scale = (1.0 - 0.018 * press) * (0.97 + 0.03 * m.size.max(m.leave));
+        let tf = motion::scale_about(rect.center(), scale, vec2(m.leave * 28.0, lift));
+        card.set_clip_rect(motion::clip_for(tf, slot.expand(3.0).intersect(ui.clip_rect())));
+        card.with_visual_transform(tf, |cui| {
+            let pal = self.pal;
+            let p = cui.painter().clone();
+            let fill = mix(mix(pal.card, pal.card_hover, hover), pal.card_press, press);
+            p.rect_filled(rect, 6, fill);
+            if hover > 0.0 {
+                if let Some(ptr) = ctx.pointer_latest_pos() {
+                    let light = if pal.dark { mix(Color32::WHITE, pal.accent, 0.35) } else { pal.accent };
+                    let strength = if pal.dark { 0.10 } else { 0.08 };
+                    motion::spotlight(&p, rect, 6.0, ptr, with_alpha(light, strength), hover);
+                }
             }
-            icons::paint(&p, more_rect.shrink(6.0), Icon::More, pal.text2);
+            let edge =
+                mix(pal.stroke, with_alpha(pal.accent, if pal.dark { 0.38 } else { 0.30 }), hover * 0.7);
+            p.rect_stroke(rect, 6, Stroke::new(1.0, edge), StrokeKind::Inside);
+            if sel > 0.0 {
+                let grow = (1.0 - sel) * 3.0;
+                p.rect_stroke(
+                    rect.expand(1.0 + grow),
+                    7,
+                    Stroke::new(2.0, pal.text.gamma_multiply(sel)),
+                    StrokeKind::Outside,
+                );
+            }
+
+            // Kind icon
+            let icon_rect = Rect::from_min_size(rect.min + vec2(PAD, 11.0), vec2(28.0, 28.0));
+            p.rect_filled(icon_rect, 6, mix(pal.subtle_hover, with_alpha(pal.accent, 0.16), hover));
+            let kind_icon = if e.is_image() { Icon::Image } else { Icon::Text };
+            icons::paint(&p, icon_rect.shrink(6.0), kind_icon, mix(pal.text2, pal.accent, hover));
+
+            let mut y = rect.top() + 11.0;
+            match &e.kind {
+                EntryKind::Text { text } => {
+                    let g = self.preview_galley(cui, e, text, text_w);
+                    let gh = g.size().y;
+                    p.galley(pos2(rect.left() + text_x, y), g, pal.text);
+                    y += gh;
+                }
+                EntryKind::Image { width, height, mime, .. } => {
+                    let size = image_display_size(vec2(*width as f32, *height as f32), text_w);
+                    let r = Rect::from_min_size(pos2(rect.left() + text_x, y), size);
+                    self.paint_thumb(cui, e, r, mime == "image/gif");
+                    y += size.y;
+                }
+            }
+            if self.settings.show_timestamps {
+                let g = p.layout_no_wrap(util::relative_time(e.created), regular(11.5 * fs), pal.text3);
+                p.galley(pos2(rect.left() + text_x, y + 4.0), g, pal.text3);
+            }
+
+            let more_a = if menu_open { 1.0 } else { hover };
+            if more_a > 0.0 {
+                if more_hover > 0.0 {
+                    p.rect_filled(more_rect, 4, pal.subtle_hover.gamma_multiply(more_hover));
+                }
+                icons::paint(&p, more_rect.shrink(6.0), Icon::More, pal.text2.gamma_multiply(more_a));
+            }
+        });
+
+        if leaving {
+            return;
         }
         let id = e.id.clone();
         egui::Popup::menu(&more).show(|ui| self.entry_menu(ui, &id));
@@ -169,9 +217,21 @@ impl Popup {
 
     pub(super) fn paint_thumb(&mut self, ui: &Ui, e: &Entry, rect: Rect, is_gif: bool) {
         let p = ui.painter();
-        if !self.thumbs.contains_key(&e.id) {
-            // GIF frames decode on a worker thread; the still thumbnail shows
-            // until they arrive (they replace it in `logic`).
+        if !self.thumbs.contains_key(&e.id) && self.thumb_pending.insert(e.id.clone()) {
+            // Still thumbnails decode on the loader thread, GIF frames on
+            // their own; the still shows until the frames arrive.
+            match e.thumb_path() {
+                Some(tp) => {
+                    if self.thumb_tx.send((e.id.clone(), tp)).is_err() {
+                        self.thumb_pending.remove(&e.id);
+                        self.thumbs.insert(e.id.clone(), Thumb::Failed);
+                    }
+                }
+                None => {
+                    self.thumb_pending.remove(&e.id);
+                    self.thumbs.insert(e.id.clone(), Thumb::Failed);
+                }
+            }
             if is_gif && self.gif_pending.insert(e.id.clone()) {
                 let tx = self.gif_tx.clone();
                 let id = e.id.clone();
@@ -183,19 +243,20 @@ impl Popup {
                     ctx.request_repaint();
                 });
             }
-            let thumb = match e.thumb_path().and_then(|tp| image::open(tp).ok()) {
-                Some(img) => Thumb::Still(crate::ui::texture_from_rgba(
-                    ui.ctx(),
-                    &format!("thumb-{}", e.id),
-                    &img.to_rgba8(),
-                )),
-                None => Thumb::Failed,
-            };
-            self.thumbs.insert(e.id.clone(), thumb);
+        }
+        // Thumbnails fade (and settle) in as they arrive.
+        let born = match self.thumb_born.get(&e.id) {
+            Some(at) => motion::ease_out_cubic(motion::since(ui.ctx(), *at, 0.0, motion::NORMAL)),
+            None => 0.0,
+        };
+        let tint = Color32::WHITE.gamma_multiply(born);
+        let img_rect = Rect::from_center_size(rect.center(), rect.size() * (0.97 + 0.03 * born));
+        if born < 1.0 {
+            p.rect_filled(rect, 4, self.pal.subtle_hover.gamma_multiply(1.0 - born));
         }
         match self.thumbs.get(&e.id) {
             Some(Thumb::Still(tex)) => {
-                egui::Image::new((tex.id(), rect.size())).corner_radius(4).paint_at(ui, rect);
+                egui::Image::new((tex.id(), rect.size())).corner_radius(4).tint(tint).paint_at(ui, img_rect);
             }
             Some(Thumb::Gif(frames, total)) => {
                 let t = self.started.elapsed().as_millis() as u64 % total.as_millis().max(1) as u64;
@@ -208,11 +269,13 @@ impl Popup {
                         break;
                     }
                 }
-                let (tex, d) = &frames[idx];
-                egui::Image::new((tex.id(), rect.size())).corner_radius(4).paint_at(ui, rect);
-                ui.ctx().request_repaint_after(*d / 2);
+                let (tex, _) = &frames[idx];
+                egui::Image::new((tex.id(), rect.size())).corner_radius(4).tint(tint).paint_at(ui, img_rect);
+                // Wake exactly when the next frame is due, not before.
+                let next = acc.saturating_sub(t).max(10);
+                ui.ctx().request_repaint_after(Duration::from_millis(next));
             }
-            _ => {
+            Some(Thumb::Failed) => {
                 p.rect_filled(rect, 4, self.pal.subtle_hover);
                 icons::paint(
                     p,
@@ -221,6 +284,7 @@ impl Popup {
                     self.pal.text3,
                 );
             }
+            None => {}
         }
         if is_gif {
             let g = p.layout_no_wrap("GIF".into(), medium(10.0), Color32::WHITE);
@@ -234,25 +298,38 @@ impl Popup {
     }
 
     pub(super) fn empty_state(&self, ui: &mut Ui, icon: Icon, title: &str, body: &str) {
+        let ctx = ui.ctx().clone();
         let avail = ui.available_rect_before_wrap();
         let center = pos2(avail.center().x, avail.top() + avail.height() * 0.38);
         let p = ui.painter();
-        icons::paint(p, Rect::from_center_size(center, vec2(40.0, 40.0)), icon, self.pal.text3);
+        // The icon pops in on a soft accent halo; the words follow.
+        let pop = motion::ease_out_back(motion::since(&ctx, self.list_epoch, 0.05, motion::SLOW + 0.1));
+        let t1 = motion::ease_out_cubic(motion::since(&ctx, self.list_epoch, 0.14, motion::SLOW));
+        let t2 = motion::ease_out_cubic(motion::since(&ctx, self.list_epoch, 0.22, motion::SLOW));
+        let halo = with_alpha(self.pal.accent, if self.pal.dark { 0.14 } else { 0.10 });
+        p.circle_filled(center, 34.0 * pop.max(0.0), halo.gamma_multiply(pop.clamp(0.0, 1.0)));
+        icons::paint(
+            p,
+            Rect::from_center_size(center, vec2(40.0, 40.0) * pop.max(0.0)),
+            icon,
+            mix(self.pal.text3, self.pal.accent, 0.35),
+        );
         let g = p.layout(
             title.to_string(),
             medium(14.0 * self.settings.font_scale),
             self.pal.text,
             avail.width() - 48.0,
         );
-        let ty = center.y + 34.0;
+        let ty = center.y + 44.0 + (1.0 - t1) * 8.0;
         let gh = g.size().y;
-        p.galley(pos2(center.x - g.size().x / 2.0, ty), g, self.pal.text);
+        p.galley(pos2(center.x - g.size().x / 2.0, ty), g, self.pal.text.gamma_multiply(t1));
         let b = p.layout(
             body.to_string(),
             regular(12.5 * self.settings.font_scale),
             self.pal.text2,
             avail.width() - 64.0,
         );
-        p.galley(pos2(center.x - b.size().x / 2.0, ty + gh + 6.0), b, self.pal.text2);
+        let by = center.y + 44.0 + gh + 6.0 + (1.0 - t2) * 8.0;
+        p.galley(pos2(center.x - b.size().x / 2.0, by), b, self.pal.text2.gamma_multiply(t2));
     }
 }

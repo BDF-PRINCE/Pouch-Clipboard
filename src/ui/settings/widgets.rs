@@ -30,33 +30,74 @@ impl SettingsApp {
             if self.daemon_ok { pal.text2 } else { pal.danger },
         );
         ui.add_space(10.0);
+        // The selection is painted under the items once their places are
+        // known, so it can glide from one to the next.
+        let ctx = ui.ctx().clone();
+        let under = ui.painter().add(egui::Shape::Noop);
+        let mut picked = None;
+        let mut active_rect = None;
         for (page, icon, label) in PAGES {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
             let active = self.page == page;
-            if active || resp.hovered() {
-                ui.painter().rect_filled(rect, 4, if active { pal.card_hover } else { pal.subtle_hover });
-            }
             if active {
-                let pill = Rect::from_min_size(pos2(rect.left(), rect.center().y - 8.0), vec2(3.0, 16.0));
-                ui.painter().rect_filled(pill, 2, pal.accent);
+                active_rect = Some(rect);
             }
+            let h = motion::hover(&ctx, resp.id.with("hover"), resp.hovered() && !active);
+            if h > 0.0 {
+                ui.painter().rect_filled(rect, 4, pal.subtle_hover.gamma_multiply(h));
+            }
+            let press = motion::hover(&ctx, resp.id.with("press"), resp.is_pointer_button_down_on());
+            let on = motion::presence(&ctx, resp.id.with("on"), active, motion::NORMAL);
+            // Items lean in a little on hover and when chosen.
+            let nudge = 3.0 * h.max(on);
             icons::paint(
                 ui.painter(),
-                Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(16.0, 16.0)),
+                Rect::from_center_size(
+                    pos2(rect.left() + 22.0 + nudge, rect.center().y),
+                    vec2(16.0, 16.0) * (1.0 - 0.12 * press),
+                ),
                 icon,
-                pal.text,
+                mix(pal.text, pal.accent, on * 0.85),
             );
             ui.painter().text(
-                pos2(rect.left() + 44.0, rect.center().y),
+                pos2(rect.left() + 44.0 + nudge, rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
                 regular(14.0),
                 pal.text,
             );
             if resp.clicked() {
-                self.page = page;
+                picked = Some(page);
             }
             ui.add_space(2.0);
+        }
+        if let Some(r) = active_rect {
+            let y = motion::tween(
+                &ctx,
+                egui::Id::unique("nav-sel-y"),
+                r.top(),
+                motion::NORMAL + 0.06,
+                motion::ease_out_cubic,
+            );
+            let travel = (y - r.top()).abs();
+            let sel = Rect::from_min_size(pos2(r.left(), y), r.size());
+            let pill_h = 16.0 + (travel * 0.25).min(22.0);
+            let pill = Rect::from_center_size(pos2(sel.left() + 1.5, sel.center().y), vec2(3.0, pill_h));
+            // A faint accent light sits behind the chosen item.
+            let glow = with_alpha(pal.accent, if pal.dark { 0.12 } else { 0.08 });
+            let mut shapes = vec![egui::Shape::rect_filled(sel, 4, pal.card_hover)];
+            shapes.extend(motion::glow_shape(
+                sel,
+                4.0,
+                pos2(sel.left(), sel.center().y),
+                vec2(180.0, 34.0),
+                glow,
+            ));
+            shapes.push(egui::Shape::rect_filled(pill, 2, pal.accent));
+            ui.painter().set(under, egui::Shape::Vec(shapes));
+        }
+        if let Some(p) = picked {
+            self.open_page(p);
         }
     }
 
@@ -112,9 +153,14 @@ pub(super) fn row_with(
     control: impl FnOnce(&mut Ui),
 ) {
     let pal = *pal;
-    Frame::NONE
-        .fill(pal.card)
-        .stroke(Stroke::new(1.0, pal.stroke))
+    // Hover brightens the card; the pointer position from last frame drives it
+    // (a frame can't know it's hovered before it's laid out).
+    let id = ui.scope_id().with(("row", title));
+    let was_hovered = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let h = motion::hover(ui.ctx(), id.with("t"), was_hovered);
+    let resp = Frame::NONE
+        .fill(mix(pal.card, pal.card_hover, h * 0.7))
+        .stroke(Stroke::new(1.0, mix(pal.stroke, with_alpha(pal.accent, 0.25), h * 0.6)))
         .corner_radius(6)
         .inner_margin(Margin { left: 16, right: 16, top: 12, bottom: 12 })
         .show(ui, |ui| {
@@ -140,7 +186,13 @@ pub(super) fn row_with(
                 });
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| control(ui));
             });
-        });
+        })
+        .response;
+    let hovered = resp.contains_pointer();
+    if hovered != was_hovered {
+        ui.ctx().data_mut(|d| d.insert_temp(id, hovered));
+        ui.ctx().request_repaint();
+    }
 }
 
 /// Fluent toggle switch with an On/Off label.
@@ -149,16 +201,32 @@ pub(super) fn toggle(ui: &mut Ui, pal: &Palette, on: &mut bool) -> egui::Respons
     if resp.clicked() {
         *on = !*on;
     }
-    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
+    let ctx = ui.ctx();
+    // The knob slides with a little overshoot, the track cross-fades to the
+    // accent, and the knob stretches while pressed (like Windows 11).
+    let t = motion::tween(ctx, resp.id.with("pos"), if *on { 1.0 } else { 0.0 }, 0.28, motion::ease_out_back);
+    let fill = motion::presence(ctx, resp.id.with("fill"), *on, motion::FAST + 0.04);
+    let hover = motion::hover(ctx, resp.id.with("hover"), resp.hovered());
+    let press = motion::hover(ctx, resp.id.with("press"), resp.is_pointer_button_down_on());
     let p = ui.painter();
-    if *on {
-        p.rect_filled(rect, 10, pal.accent);
-    } else {
-        p.rect_stroke(rect.shrink(0.5), 10, Stroke::new(1.0, pal.text2), StrokeKind::Inside);
+    if fill < 1.0 {
+        p.rect_filled(rect, 10, pal.subtle_hover.gamma_multiply(hover * (1.0 - fill)));
+        p.rect_stroke(
+            rect.shrink(0.5),
+            10,
+            Stroke::new(1.0, pal.text2.gamma_multiply(1.0 - fill)),
+            StrokeKind::Inside,
+        );
     }
-    let knob_r = if resp.hovered() { 7.0 } else { 6.0 };
+    if fill > 0.0 {
+        let accent = mix(pal.accent, crate::ui::darken(pal.accent, -0.08), hover);
+        p.rect_filled(rect, 10, accent.gamma_multiply(fill));
+    }
+    let knob_r = 6.0 + hover;
+    let stretch = 5.0 * press;
     let x = egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), t);
-    p.circle_filled(pos2(x, rect.center().y), knob_r, if *on { pal.on_accent } else { pal.text2 });
+    let knob = Rect::from_center_size(pos2(x, rect.center().y), vec2(knob_r * 2.0 + stretch, knob_r * 2.0));
+    p.rect_filled(knob, knob_r, mix(pal.text2, pal.on_accent, fill));
     ui.add_space(8.0);
     ui.label(egui::RichText::new(if *on { "On" } else { "Off" }).color(pal.text));
     resp
@@ -199,17 +267,15 @@ pub(super) fn segmented<T: PartialEq + Copy>(
     value: &mut T,
     options: &[(T, &str)],
 ) {
+    let base = ui.scope_id().with(("seg", value as *const T as usize));
     for (v, label) in options.iter().rev() {
         let selected = *value == *v;
-        let b = egui::Button::new(egui::RichText::new(*label).color(if selected {
-            pal.on_accent
-        } else {
-            pal.text
-        }))
-        .fill(if selected { pal.accent } else { pal.field })
-        .stroke(Stroke::new(1.0, if selected { Color32::TRANSPARENT } else { pal.stroke }))
-        .corner_radius(4)
-        .min_size(vec2(72.0, 30.0));
+        let t = motion::presence(ui.ctx(), base.with(*label), selected, motion::NORMAL);
+        let b = egui::Button::new(egui::RichText::new(*label).color(mix(pal.text, pal.on_accent, t)))
+            .fill(mix(pal.field, pal.accent, t))
+            .stroke(Stroke::new(1.0, pal.stroke.gamma_multiply(1.0 - t)))
+            .corner_radius(4)
+            .min_size(vec2(72.0, 30.0));
         if ui.add(b).clicked() {
             *value = *v;
         }

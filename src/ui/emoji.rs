@@ -2,6 +2,7 @@
 //! Noto Color Emoji font with swash (egui itself only draws monochrome glyphs).
 
 use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use emojis::{Group, SkinTone};
@@ -21,8 +22,15 @@ const FONT_PATHS: &[&str] = &[
 
 const TEX_SIZE: u32 = 72;
 
+/// The color emoji font is ~10 MB: it's read on a thread so opening a window
+/// never waits for it.
+enum Font {
+    Loading(Receiver<Option<Vec<u8>>>),
+    Ready(Option<Vec<u8>>),
+}
+
 pub struct EmojiRenderer {
-    font: Option<Vec<u8>>,
+    font: Font,
     shape: ShapeContext,
     scale: ScaleContext,
     cache: HashMap<String, Option<TextureHandle>>,
@@ -31,10 +39,15 @@ pub struct EmojiRenderer {
 }
 
 impl EmojiRenderer {
-    pub fn new() -> Self {
-        let font = FONT_PATHS.iter().find_map(|p| std::fs::read(p).ok());
+    pub fn new(ctx: &egui::Context) -> Self {
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(FONT_PATHS.iter().find_map(|p| std::fs::read(p).ok()));
+            ctx.request_repaint();
+        });
         Self {
-            font,
+            font: Font::Loading(rx),
             shape: ShapeContext::new(),
             scale: ScaleContext::new(),
             cache: HashMap::new(),
@@ -42,8 +55,21 @@ impl EmojiRenderer {
         }
     }
 
-    pub fn available(&self) -> bool {
-        self.font.is_some()
+    /// False only once it's known there's no color emoji font (while it
+    /// loads, it's assumed there is one).
+    pub fn available(&mut self) -> bool {
+        self.poll_font();
+        !matches!(self.font, Font::Ready(None))
+    }
+
+    fn poll_font(&mut self) {
+        if let Font::Loading(rx) = &self.font {
+            match rx.try_recv() {
+                Ok(f) => self.font = Font::Ready(f),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.font = Font::Ready(None),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
     pub fn begin_frame(&mut self) {
@@ -55,6 +81,10 @@ impl EmojiRenderer {
     pub fn get(&mut self, ctx: &egui::Context, emoji: &str) -> (Option<TextureHandle>, bool) {
         if let Some(t) = self.cache.get(emoji) {
             return (t.clone(), false);
+        }
+        self.poll_font();
+        if matches!(self.font, Font::Loading(_)) {
+            return (None, true);
         }
         if self.budget == 0 {
             return (None, true);
@@ -68,7 +98,7 @@ impl EmojiRenderer {
     }
 
     fn rasterize(&mut self, s: &str) -> Option<ColorImage> {
-        let data = self.font.as_ref()?;
+        let Font::Ready(Some(data)) = &self.font else { return None };
         let font = FontRef::from_index(data, 0)?;
         let px = 109.0; // Noto Color Emoji's native strike
 

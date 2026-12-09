@@ -89,6 +89,8 @@ pub struct Settings {
     pub show_timestamps: bool,
     pub preview_lines: usize,
     pub open_animation: bool,
+    /// Pouch's own motion: transitions, hover fades, entrances.
+    pub animations: bool,
 
     // Background & blur
     pub background: BackgroundMode,
@@ -149,6 +151,7 @@ impl Default for Settings {
             show_timestamps: true,
             preview_lines: 3,
             open_animation: true,
+            animations: true,
 
             background: BackgroundMode::GlobalBlur,
             blur_engine: BlurEngine::Compositor,

@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.2.0: Make it pretty
+
+### Added
+- Motion throughout the popup: cards stagger in when it opens, tab content
+  slides in from the side of the tab you picked, and the tab selection glides
+  between tabs with a stretching accent pill.
+- Cards light up under the pointer (a soft spotlight that follows it), fade
+  their hover and press states, and squeeze slightly when pressed. The
+  keyboard selection ring settles into place.
+- Removing an item folds its card away; "Clear all" sweeps the cards out one
+  after another; items that arrive while the popup is open grow in. The item
+  count rolls to its new value.
+- A soft accent glow lights the top of the popup and drifts to the active tab.
+- Dialogs spring up from the backdrop; the Save / Unlock button shows a
+  spinner while the password is processed. Toasts spring up with an icon.
+- Emoji grow on hover, the category pill slides, and the skin-tone row opens
+  and closes with its hands popping in.
+- Settings: the navigation selection glides between pages, pages rise in,
+  rows brighten on hover, toggles slide with a little overshoot and cross-fade,
+  and changing the theme or accent color morphs the whole window to the new
+  colors. Scroll areas fade content out at their edges.
+- **Appearance → Animations** turns all of Pouch's own motion off.
+
+### Changed
+- The tray menu is plainer: no item icons, and "Clear clipboard history" /
+  "Quit Pouch" are now "Clear history" / "Quit".
+- Keyboard selection (↑/↓) now scrolls the selected item into view.
+
+### Performance
+- The popup no longer redraws twice a second to check for changes. A
+  background thread watches the history and vault files and wakes it only when
+  one changes, so an idle popup draws nothing.
+- The Settings window no longer redraws every second or parses the whole
+  history on the UI thread every two seconds: a background thread does that
+  and wakes it only when something changed.
+- Image thumbnails decode on a background thread (and fade in), so opening a
+  history full of images doesn't stall the first frame.
+- Text previews are laid out once per item instead of every frame.
+- Animated GIFs wake the popup exactly when their next frame is due.
+- The ~10 MB color emoji font loads on a background thread instead of
+  delaying every window's startup.
+- Every animation asks for frames only while it is moving.
+
 ## 0.1.5
 
 ### Fixed

@@ -248,11 +248,14 @@ pub fn icon_button(
     hover_fill: Color32,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 4, hover_fill);
+    let ctx = ui.ctx();
+    let h = crate::ui::motion::hover(ctx, resp.id.with("hover"), resp.hovered());
+    if h > 0.0 {
+        ui.painter().rect_filled(rect, 4, hover_fill.gamma_multiply(h));
     }
-    let icon_rect = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
-    let c = if resp.is_pointer_button_down_on() { crate::ui::with_alpha(color, 0.65) } else { color };
+    let press = crate::ui::motion::hover(ctx, resp.id.with("press"), resp.is_pointer_button_down_on());
+    let icon_rect = Rect::from_center_size(rect.center(), vec2(16.0, 16.0) * (1.0 - 0.14 * press));
+    let c = crate::ui::motion::mix(color, crate::ui::with_alpha(color, 0.65), press);
     paint(ui.painter(), icon_rect, icon, c);
     resp
 }

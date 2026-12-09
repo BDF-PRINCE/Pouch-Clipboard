@@ -26,109 +26,132 @@ impl Popup {
         }
         let area = egui::Modal::default_area(Id::unique("pouch-dialog"))
             .anchor(Align2::CENTER_CENTER, vec2(shake_x, 0.0));
-        let modal =
-            egui::Modal::new(Id::unique("pouch-dialog")).area(area).backdrop_color(pal.backdrop).frame(
-                Frame::NONE
-                    .fill(pal.menu)
-                    .stroke(Stroke::new(1.0, pal.stroke))
-                    .corner_radius(8)
-                    .inner_margin(Margin::same(20))
-                    .shadow(ctx.global_style().visuals.window_shadow),
-            );
+        // The backdrop fades in (egui's area fade) while the dialog springs
+        // up from slightly smaller and lower.
+        let modal = egui::Modal::new(Id::unique("pouch-dialog"))
+            .area(area)
+            .backdrop_color(pal.backdrop)
+            .frame(Frame::NONE);
+        let card = Frame::NONE
+            .fill(pal.menu)
+            .stroke(Stroke::new(1.0, pal.stroke))
+            .corner_radius(8)
+            .inner_margin(Margin::same(20))
+            .shadow(ctx.global_style().visuals.window_shadow);
+        let pop = motion::ease_out_back(motion::since(ctx, self.dialog_at, 0.0, motion::SLOW - 0.04));
+        let center = ctx.content_rect().center() + vec2(shake_x, 0.0);
+        let tf = motion::scale_about(center, 0.9 + 0.1 * pop, vec2(0.0, (1.0 - pop) * 14.0));
         let fs = self.settings.font_scale;
         let enter = ctx.input(|i| i.key_pressed(Key::Enter));
         let resp = modal.show(ctx, |ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.y = 6.0;
-            match self.dialog.as_mut().unwrap() {
-                Dialog::Seal { title, pw, pw2, show, error, busy, focused, .. } => {
-                    // Title-less: just the fields.
-                    field_label(ui, "Title", Some((title.chars().count(), TITLE_MAX)), &pal);
-                    let t = ui.add_enabled(
-                        !*busy,
-                        egui::TextEdit::singleline(title)
-                            .hint_text("Give this secret a name")
-                            .char_limit(TITLE_MAX)
-                            .desired_width(f32::INFINITY)
-                            .margin(vec2(10.0, 8.0))
-                            .font(regular(14.0 * fs)),
-                    );
-                    if !*focused {
-                        t.request_focus();
-                        *focused = true;
-                    }
-                    ui.add_space(4.0);
-                    field_label(ui, "Password", Some((pw.chars().count(), PASSWORD_MAX)), &pal);
-                    password_field(ui, pw, show, "Password", *busy, &pal, fs);
-                    ui.add_space(4.0);
-                    field_label(ui, "Confirm password", None, &pal);
-                    password_field(ui, pw2, show, "Type it again", *busy, &pal, fs);
-                    if !pw2.is_empty() && pw != pw2 {
-                        ui.label(egui::RichText::new("Passwords don't match").color(pal.danger).size(12.0));
-                    } else if let Some(e) = error {
-                        ui.label(egui::RichText::new(e.as_str()).color(pal.danger).size(12.0));
-                    }
-                    ui.add_space(10.0);
-                    let (c, ok) =
-                        dialog_buttons(ui, &pal, if *busy { "Encrypting…" } else { "Save" }, *busy, false);
-                    close = c;
-                    submit = ok || (enter && !*busy);
-                }
-                Dialog::Unlock { title, pw, show, error, busy, focused, mode, .. } => {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                        ui.painter().rect_filled(r, 6, with_alpha(pal.accent, 0.18));
-                        icons::paint(ui.painter(), r.shrink(7.0), Icon::Lock, pal.accent);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.label(
-                                egui::RichText::new(title.as_str()).font(medium(14.0 * fs)).color(pal.text),
+            ui.with_visual_transform(tf, |ui| {
+                card.show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    match self.dialog.as_mut().unwrap() {
+                        Dialog::Seal { title, pw, pw2, show, error, busy, focused, .. } => {
+                            // Title-less: just the fields.
+                            field_label(ui, "Title", Some((title.chars().count(), TITLE_MAX)), &pal);
+                            let t = ui.add_enabled(
+                                !*busy,
+                                egui::TextEdit::singleline(title)
+                                    .hint_text("Give this secret a name")
+                                    .char_limit(TITLE_MAX)
+                                    .desired_width(f32::INFINITY)
+                                    .margin(vec2(10.0, 8.0))
+                                    .font(regular(14.0 * fs)),
                             );
-                            let sub = match mode {
-                                UnlockMode::Copy => "Enter its password to copy it",
-                                UnlockMode::MoveToClipboard => "Enter its password to move it to Clipboard",
+                            if !*focused {
+                                t.request_focus();
+                                *focused = true;
+                            }
+                            ui.add_space(4.0);
+                            field_label(ui, "Password", Some((pw.chars().count(), PASSWORD_MAX)), &pal);
+                            password_field(ui, pw, show, "Password", *busy, &pal, fs);
+                            ui.add_space(4.0);
+                            field_label(ui, "Confirm password", None, &pal);
+                            password_field(ui, pw2, show, "Type it again", *busy, &pal, fs);
+                            if !pw2.is_empty() && pw != pw2 {
+                                ui.label(
+                                    egui::RichText::new("Passwords don't match").color(pal.danger).size(12.0),
+                                );
+                            } else if let Some(e) = error {
+                                ui.label(egui::RichText::new(e.as_str()).color(pal.danger).size(12.0));
+                            }
+                            ui.add_space(10.0);
+                            let (c, ok) = dialog_buttons(
+                                ui,
+                                &pal,
+                                if *busy { "Encrypting…" } else { "Save" },
+                                *busy,
+                                false,
+                            );
+                            close = c;
+                            submit = ok || (enter && !*busy);
+                        }
+                        Dialog::Unlock { title, pw, show, error, busy, focused, mode, .. } => {
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                                ui.painter().rect_filled(r, 6, with_alpha(pal.accent, 0.18));
+                                icons::paint(ui.painter(), r.shrink(7.0), Icon::Lock, pal.accent);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.label(
+                                        egui::RichText::new(title.as_str())
+                                            .font(medium(14.0 * fs))
+                                            .color(pal.text),
+                                    );
+                                    let sub = match mode {
+                                        UnlockMode::Copy => "Enter its password to copy it",
+                                        UnlockMode::MoveToClipboard => {
+                                            "Enter its password to move it to Clipboard"
+                                        }
+                                    };
+                                    ui.label(egui::RichText::new(sub).size(12.0 * fs).color(pal.text2));
+                                });
+                            });
+                            ui.add_space(8.0);
+                            let r = password_field(ui, pw, show, "Password", *busy, &pal, fs);
+                            if !*focused {
+                                r.request_focus();
+                                *focused = true;
+                            }
+                            if let Some(e) = error {
+                                ui.label(egui::RichText::new(e.as_str()).color(pal.danger).size(12.0));
+                            }
+                            ui.add_space(10.0);
+                            let label = if *busy {
+                                "Unlocking…"
+                            } else if *mode == UnlockMode::Copy {
+                                "Unlock"
+                            } else {
+                                "Move"
                             };
-                            ui.label(egui::RichText::new(sub).size(12.0 * fs).color(pal.text2));
-                        });
-                    });
-                    ui.add_space(8.0);
-                    let r = password_field(ui, pw, show, "Password", *busy, &pal, fs);
-                    if !*focused {
-                        r.request_focus();
-                        *focused = true;
+                            let (c, ok) = dialog_buttons(ui, &pal, label, *busy, false);
+                            close = c;
+                            submit = ok || (enter && !*busy);
+                        }
+                        Dialog::ConfirmDelete { title, .. } => {
+                            ui.label(
+                                egui::RichText::new(format!("Are you sure to delete {title}?"))
+                                    .font(medium(15.0 * fs))
+                                    .color(pal.text),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "This secret will be gone for good. It can't be recovered.",
+                                )
+                                .size(12.5 * fs)
+                                .color(pal.text2),
+                            );
+                            ui.add_space(12.0);
+                            let (c, ok) = dialog_buttons(ui, &pal, "Delete", false, true);
+                            close = c;
+                            submit = ok || enter;
+                        }
                     }
-                    if let Some(e) = error {
-                        ui.label(egui::RichText::new(e.as_str()).color(pal.danger).size(12.0));
-                    }
-                    ui.add_space(10.0);
-                    let label = if *busy {
-                        "Unlocking…"
-                    } else if *mode == UnlockMode::Copy {
-                        "Unlock"
-                    } else {
-                        "Move"
-                    };
-                    let (c, ok) = dialog_buttons(ui, &pal, label, *busy, false);
-                    close = c;
-                    submit = ok || (enter && !*busy);
-                }
-                Dialog::ConfirmDelete { title, .. } => {
-                    ui.label(
-                        egui::RichText::new(format!("Are you sure to delete {title}?"))
-                            .font(medium(15.0 * fs))
-                            .color(pal.text),
-                    );
-                    ui.label(
-                        egui::RichText::new("This secret will be gone for good. It can't be recovered.")
-                            .size(12.5 * fs)
-                            .color(pal.text2),
-                    );
-                    ui.add_space(12.0);
-                    let (c, ok) = dialog_buttons(ui, &pal, "Delete", false, true);
-                    close = c;
-                    submit = ok || enter;
-                }
-            }
+                })
+            })
         });
         if resp.should_close() && !self.dialog_busy() {
             close = true;
@@ -222,14 +245,10 @@ impl Popup {
                 });
             }
             Some(Dialog::ConfirmDelete { secret_id, title }) => {
-                let id = secret_id.clone();
-                let title = title.clone();
-                match Vault::mutate(|v| v.secrets.retain(|s| s.id != id)) {
-                    Ok(()) => self.toast(format!("Deleted {title}"), false),
-                    Err(e) => self.toast(format!("Couldn't delete: {e}"), true),
-                }
-                self.reload_vault();
+                // The card folds away, then the secret is deleted.
+                let (id, title) = (secret_id.clone(), title.clone());
                 self.dialog = None;
+                self.leave(id, LeaveOp::DeleteSecret { title });
             }
             None => {}
         }
@@ -413,6 +432,10 @@ fn dialog_buttons(ui: &mut Ui, pal: &Palette, primary: &str, busy: bool, danger:
                 .min_size(vec2(w, 32.0)),
         );
         ok = b.clicked();
+        if busy {
+            let c = pos2(b.rect.left() + 18.0, b.rect.center().y);
+            motion::spinner(ui.painter(), c, 6.0, text_color, ui.ctx());
+        }
     });
     (cancel, ok)
 }

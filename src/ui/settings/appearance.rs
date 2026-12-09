@@ -84,6 +84,15 @@ impl SettingsApp {
         self.row(ui, None, "Open animation", "Hyprland's pop-in animation when the popup appears", |ui| {
             toggle(ui, &pal, &mut s.open_animation);
         });
+        self.row(
+            ui,
+            None,
+            "Animations",
+            "Smooth transitions, hover light and motion inside Pouch. Turn off for an instant, still interface",
+            |ui| {
+                toggle(ui, &pal, &mut s.animations);
+            },
+        );
 
         self.group(ui, "Items");
         self.row(

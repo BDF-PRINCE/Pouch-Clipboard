@@ -13,7 +13,7 @@ Press <kbd>Super</kbd>+<kbd>V</kbd> to open a small panel at your cursor with th
 
 There's also a Settings window (gear icon) and a tray icon.
 
-> **Status: 0.1.5, early.** Where Pouch runs:
+> **Status: 0.2.0, early.** Where Pouch runs:
 >
 > | Platform | Support |
 > |---|---|
@@ -135,12 +135,12 @@ pouch version      print the version
 
 ### Tray menu
 
-Left-click opens the popup. The right-click menu has: Open clipboard, Settings, Pause recording, Clear clipboard history, Quit Pouch.
+Left-click opens the popup. The right-click menu has: Open clipboard, Settings, Pause recording, Clear history, Quit.
 
 ### Settings
 
 Settings save automatically. The sections are:
-- **Appearance:** theme, accent, opacity, size, position
+- **Appearance:** theme, accent, opacity, size, position, animations
 - **Background & blur:** live compositor blur or snapshot blur, and custom background images/GIFs, each with its own blur
 - **Clipboard:** history limit, images, paste on select, terminal classes for <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>
 - **Secret vault:** auto-clear time, paste on unlock

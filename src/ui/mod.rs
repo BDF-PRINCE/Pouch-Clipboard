@@ -1,5 +1,6 @@
 pub mod emoji;
 pub mod icons;
+pub mod motion;
 pub mod popup;
 pub mod settings;
 
@@ -93,6 +94,33 @@ impl Palette {
                 subtle_hover: black(0.04),
                 backdrop: black(0.25),
             }
+        }
+    }
+}
+
+impl Palette {
+    /// The palette part-way from `a` to `b`, for smooth theme and accent changes.
+    pub fn lerp(a: &Palette, b: &Palette, t: f32) -> Palette {
+        let m = motion::mix;
+        Palette {
+            dark: if t < 0.5 { a.dark } else { b.dark },
+            panel: m(a.panel, b.panel, t),
+            card: m(a.card, b.card, t),
+            card_hover: m(a.card_hover, b.card_hover, t),
+            card_press: m(a.card_press, b.card_press, t),
+            text: m(a.text, b.text, t),
+            text2: m(a.text2, b.text2, t),
+            text3: m(a.text3, b.text3, t),
+            stroke: m(a.stroke, b.stroke, t),
+            divider: m(a.divider, b.divider, t),
+            accent: m(a.accent, b.accent, t),
+            on_accent: m(a.on_accent, b.on_accent, t),
+            danger: m(a.danger, b.danger, t),
+            menu: m(a.menu, b.menu, t),
+            field: m(a.field, b.field, t),
+            field_hover: m(a.field_hover, b.field_hover, t),
+            subtle_hover: m(a.subtle_hover, b.subtle_hover, t),
+            backdrop: m(a.backdrop, b.backdrop, t),
         }
     }
 }
@@ -202,7 +230,18 @@ pub fn apply_style(ctx: &egui::Context, p: &Palette, s: &Settings) {
     style.spacing.scroll.bar_width = 4.0;
     style.spacing.scroll.floating_allocated_width = 0.0;
     style.spacing.scroll.floating = true;
+    // Content melts into the edges of scroll areas instead of being cut off.
+    style.spacing.scroll.fade = egui::style::ScrollFadeStyle { strength: 0.9, size: 26.0 };
+    style.spacing.scroll.kinetic.rubber_band = s.animations;
     style.interaction.selectable_labels = false;
+    // Menus, tooltips and egui's own widgets fade with the same rhythm.
+    motion::set_enabled(s.animations);
+    style.animation_time = motion::dur(0.14);
+    style.scroll_animation = if s.animations {
+        egui::style::ScrollAnimation::default()
+    } else {
+        egui::style::ScrollAnimation::none()
+    };
 
     let mut v = if p.dark { Visuals::dark() } else { Visuals::light() };
     v.window_fill = p.menu;

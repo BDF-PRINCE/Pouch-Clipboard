@@ -83,8 +83,9 @@ impl Popup {
         // Skin tone button
         let tone_rect = Rect::from_min_max(pos2(row.right() - 36.0, row.top()), row.max);
         let tone_resp = ui.interact(tone_rect, ui.scope_id().with("tone"), Sense::click());
-        if tone_resp.hovered() || self.skin_picker {
-            ui.painter().rect_filled(tone_rect, 4, pal.subtle_hover);
+        let th = motion::hover(ui.ctx(), tone_resp.id.with("hover"), tone_resp.hovered() || self.skin_picker);
+        if th > 0.0 {
+            ui.painter().rect_filled(tone_rect, 4, pal.subtle_hover.gamma_multiply(th));
         }
         let hand =
             emojis::get("✋").map(|e| emoji::with_tone(e, self.settings.emoji_skin_tone)).unwrap_or("✋");
@@ -94,28 +95,49 @@ impl Popup {
         }
         ui.advance_cursor_after_rect(row.expand2(vec2(0.0, 4.0)));
 
-        if self.skin_picker {
-            let r = Rect::from_min_size(
+        // The skin tone row slides open (and closed), its hands popping in one by one.
+        let open =
+            motion::presence(ui.ctx(), ui.scope_id().with("skin-open"), self.skin_picker, motion::NORMAL);
+        if open > 0.0 {
+            let full = Rect::from_min_size(
                 ui.cursor().min + vec2(PAD, 2.0),
                 vec2(ui.available_width() - PAD * 2.0, 40.0),
             );
-            ui.painter().rect_filled(r, 6, pal.card);
-            let cell = (r.width() / 6.0).min(44.0);
+            let r = Rect::from_min_size(full.min, vec2(full.width(), 40.0 * open));
+            let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(full));
+            row_ui.set_clip_rect(r.intersect(ui.clip_rect()));
+            row_ui.multiply_opacity(open);
+            let ctx = ui.ctx().clone();
+            let painter = row_ui.painter().clone();
+            painter.rect_filled(full, 6, pal.card);
+            let cell = (full.width() / 6.0).min(44.0);
             for i in 0..6 {
                 let c = Rect::from_min_size(
-                    pos2(r.left() + 4.0 + cell * i as f32, r.top() + 2.0),
+                    pos2(full.left() + 4.0 + cell * i as f32, full.top() + 2.0),
                     vec2(cell - 4.0, 36.0),
                 );
                 let resp = ui.interact(c, ui.scope_id().with(("tone", i)), Sense::click());
-                if resp.hovered() || self.settings.emoji_skin_tone == i {
-                    ui.painter().rect_filled(c, 4, pal.card_hover);
+                let current = self.settings.emoji_skin_tone == i;
+                let h = motion::hover(&ctx, resp.id.with("hover"), resp.hovered() || current);
+                if h > 0.0 {
+                    painter.rect_filled(c, 4, pal.card_hover.gamma_multiply(h));
                 }
-                if self.settings.emoji_skin_tone == i {
-                    ui.painter().rect_stroke(c, 4, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+                let ring = motion::presence(&ctx, resp.id.with("ring"), current, motion::NORMAL);
+                if ring > 0.0 {
+                    painter.rect_stroke(
+                        c,
+                        4,
+                        Stroke::new(1.5, pal.accent.gamma_multiply(ring)),
+                        StrokeKind::Inside,
+                    );
                 }
                 let e = emoji::with_tone(emojis::get("✋").unwrap(), i);
-                self.paint_emoji(ui, e, Rect::from_center_size(c.center(), vec2(24.0, 24.0)));
-                if resp.clicked() {
+                let pop = (open * 1.6 - i as f32 * 0.1).clamp(0.0, 1.0);
+                let size = 24.0
+                    * motion::ease_out_back(pop)
+                    * (1.0 + 0.12 * motion::hover(&ctx, resp.id.with("grow"), resp.hovered()));
+                self.paint_emoji(&row_ui, e, Rect::from_center_size(c.center(), vec2(size, size)));
+                if resp.clicked() && self.skin_picker {
                     self.settings.emoji_skin_tone = i;
                     self.skin_picker = false;
                     if let Err(e) = Settings::update(|s| s.emoji_skin_tone = i) {
@@ -123,7 +145,10 @@ impl Popup {
                     }
                 }
             }
-            ui.advance_cursor_after_rect(r.expand2(vec2(0.0, 4.0)));
+            ui.advance_cursor_after_rect(Rect::from_min_size(
+                r.min,
+                vec2(r.width(), r.height() + 4.0 * open),
+            ));
         }
 
         let tone = self.settings.emoji_skin_tone;
@@ -210,25 +235,41 @@ impl Popup {
         );
         let n = cats.len() + 1;
         let w = (bar_rect.width() - PAD) / n as f32;
+        let searching = !query.trim().is_empty();
+        let target_x = bar_rect.left() + PAD / 2.0 + w * (self.emoji_active_cat as f32 + 0.5);
+        let pill_x = motion::tween(
+            ui.ctx(),
+            Id::unique("emoji-cat-pill"),
+            target_x,
+            motion::NORMAL + 0.04,
+            motion::ease_out_cubic,
+        );
+        let pill_on = motion::presence(ui.ctx(), Id::unique("emoji-cat-pill-on"), !searching, motion::FAST);
+        if pill_on > 0.0 {
+            let travel = (pill_x - target_x).abs();
+            let pill = Rect::from_center_size(
+                pos2(pill_x, bar_rect.top() + 4.0 + bar_h - 8.0 - 1.0),
+                vec2((14.0 + (travel * 0.5).min(24.0)) * pill_on, 3.0),
+            );
+            ui.painter().rect_filled(pill, 2, pal.accent);
+        }
         for i in 0..n {
             let c = Rect::from_min_size(
                 pos2(bar_rect.left() + PAD / 2.0 + w * i as f32, bar_rect.top() + 4.0),
                 vec2(w, bar_h - 8.0),
             );
             let resp = ui.interact(c, ui.scope_id().with(("cat", i)), Sense::click());
-            let active = query.trim().is_empty() && self.emoji_active_cat == i;
-            if resp.hovered() {
-                ui.painter().rect_filled(c.shrink2(vec2(2.0, 0.0)), 4, pal.subtle_hover);
+            let active = !searching && self.emoji_active_cat == i;
+            let h = motion::hover(ui.ctx(), resp.id.with("hover"), resp.hovered());
+            if h > 0.0 {
+                ui.painter().rect_filled(c.shrink2(vec2(2.0, 0.0)), 4, pal.subtle_hover.gamma_multiply(h));
             }
-            let ir = Rect::from_center_size(c.center(), vec2(20.0, 20.0));
+            let on = motion::presence(ui.ctx(), resp.id.with("on"), active, motion::NORMAL);
+            let ir = Rect::from_center_size(c.center() - vec2(0.0, on), vec2(20.0, 20.0) * (1.0 + 0.1 * on));
             if i == 0 {
                 icons::paint(ui.painter(), ir.shrink(1.0), Icon::Clock, pal.text2);
             } else {
                 self.paint_emoji(ui, cats[i - 1].0.icon, ir);
-            }
-            if active {
-                let pill = Rect::from_center_size(pos2(c.center().x, c.bottom() - 1.0), vec2(14.0, 3.0));
-                ui.painter().rect_filled(pill, 2, pal.accent);
             }
             let label = if i == 0 { "Most recently used" } else { cats[i - 1].0.label };
             if resp.on_hover_text(label).clicked() {
@@ -265,11 +306,18 @@ impl Popup {
                     vec2(cell, cell),
                 );
                 let resp = ui.interact(c, ui.scope_id().with(("emoji", e)), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(c.shrink(2.0), 4, pal.card_hover);
+                // Hovered emoji grow on a soft tile; pressing squeezes them.
+                let h = motion::hover(ui.ctx(), resp.id.with("hover"), resp.hovered());
+                let press = motion::hover(ui.ctx(), resp.id.with("press"), resp.is_pointer_button_down_on());
+                if h > 0.0 {
+                    ui.painter().rect_filled(c.shrink(2.0), 6, pal.card_hover.gamma_multiply(h));
                 }
-                let size = self.settings.emoji_size;
-                self.paint_emoji(ui, e, Rect::from_center_size(c.center(), vec2(size, size)));
+                let size = self.settings.emoji_size * (1.0 + 0.16 * motion::ease_out_back(h) - 0.12 * press);
+                self.paint_emoji(
+                    ui,
+                    e,
+                    Rect::from_center_size(c.center() - vec2(0.0, 1.5 * h), vec2(size, size)),
+                );
                 let resp = if name.is_empty() { resp } else { resp.on_hover_text(name) };
                 if resp.clicked() {
                     self.actions.push(Action::PickEmoji(e.clone()));

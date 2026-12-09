@@ -38,23 +38,19 @@ impl Popup {
                     self.reload_history();
                 }
             }
-            Action::Remove(id) => {
-                match History::mutate(|h| h.remove(&id)) {
-                    Ok(Some(e)) => e.delete_files(false),
-                    Ok(None) => {}
-                    Err(e) => self.toast(format!("Couldn't remove it: {e}"), true),
-                }
-                self.reload_history();
-            }
+            // The card folds away first; `finish_leaving` removes the item.
+            Action::Remove(id) => self.leave(id, LeaveOp::RemoveEntry),
             Action::ClearAll => {
-                match History::mutate(|h| std::mem::take(&mut h.entries)) {
-                    Ok(removed) => removed.iter().for_each(|e| e.delete_files(false)),
-                    Err(e) => self.toast(format!("Couldn't clear the history: {e}"), true),
+                if self.clearing.is_none() {
+                    self.clearing = Some(Instant::now());
+                    self.selected = None;
+                    if !motion::enabled() {
+                        self.finish_leaving();
+                    }
                 }
-                self.reload_history();
-                self.selected = None;
             }
             Action::AskSeal(id) => {
+                self.dialog_at = Instant::now();
                 self.dialog = Some(Dialog::Seal {
                     entry_id: id,
                     title: String::new(),
@@ -68,6 +64,7 @@ impl Popup {
             }
             Action::AskUnlock(id, mode) => {
                 if let Some(s) = self.vault.find(&id) {
+                    self.dialog_at = Instant::now();
                     self.dialog = Some(Dialog::Unlock {
                         secret_id: id,
                         title: s.title.clone(),
@@ -83,6 +80,7 @@ impl Popup {
             }
             Action::AskDelete(id) => {
                 if let Some(s) = self.vault.find(&id) {
+                    self.dialog_at = Instant::now();
                     self.dialog = Some(Dialog::ConfirmDelete { secret_id: id, title: s.title.clone() });
                 }
             }
@@ -115,26 +113,45 @@ impl Popup {
     pub(super) fn paint_toast(&mut self, ui: &Ui, full: Rect) {
         let Some((msg, at, error)) = &self.toast else { return };
         let t = at.elapsed().as_secs_f32();
-        if t > 2.2 {
+        let life = 2.4;
+        if t > life {
             self.toast = None;
             return;
         }
-        let alpha = if t < 0.15 {
-            t / 0.15
-        } else if t > 1.8 {
-            (2.2 - t) / 0.4
-        } else {
-            1.0
-        };
+        // Springs up into place, then sinks and fades away.
+        let rise = motion::spring((t / 0.45).min(1.0));
+        let out = motion::ease_in_out_cubic(((t - (life - 0.35)) / 0.35).clamp(0.0, 1.0));
+        let alpha = (t / 0.12).min(1.0) * (1.0 - out);
         let p = ui.painter();
-        let color = if *error { self.pal.danger } else { self.pal.text };
-        let g = p.layout(msg.clone(), regular(13.0), with_alpha(color, alpha), full.width() - 60.0);
-        let size = g.size() + vec2(28.0, 14.0);
-        let rect =
-            Rect::from_center_size(pos2(full.center().x, full.bottom() - 30.0 - (1.0 - alpha) * 6.0), size);
-        p.rect_filled(rect, 6, with_alpha(self.pal.menu, alpha * 0.98));
-        p.rect_stroke(rect, 6, Stroke::new(1.0, with_alpha(self.pal.stroke, alpha)), StrokeKind::Inside);
-        p.galley(rect.min + vec2(14.0, 7.0), g, color);
+        let accent = if *error { self.pal.danger } else { self.pal.accent };
+        let g = p.layout(msg.clone(), regular(13.0), self.pal.text, full.width() - 80.0);
+        let size = g.size() + vec2(48.0, 16.0);
+        let y = full.bottom() - 30.0 + (1.0 - rise) * 26.0 + out * 10.0;
+        let rect = Rect::from_center_size(pos2(full.center().x, y), size * (0.92 + 0.08 * rise.min(1.0)));
+        let shadow = egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(((if self.pal.dark { 90.0 } else { 30.0 }) * alpha) as u8),
+        };
+        p.add(shadow.as_shape(rect, CornerRadius::same(8)));
+        p.rect_filled(rect, 8, self.pal.menu.gamma_multiply(alpha));
+        motion::glow(
+            p,
+            rect,
+            8.0,
+            pos2(rect.left() + 18.0, rect.center().y),
+            vec2(80.0, 40.0),
+            with_alpha(accent, 0.18 * alpha),
+        );
+        p.rect_stroke(rect, 8, Stroke::new(1.0, self.pal.stroke.gamma_multiply(alpha)), StrokeKind::Inside);
+        let icon = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(13.0, 13.0));
+        icons::paint(p, icon, if *error { Icon::Info } else { Icon::Check }, accent.gamma_multiply(alpha));
+        p.galley(
+            pos2(rect.left() + 32.0, rect.center().y - g.size().y / 2.0),
+            g,
+            self.pal.text.gamma_multiply(alpha),
+        );
         ui.ctx().request_repaint();
     }
 }

@@ -8,14 +8,17 @@ mod emoji_tab;
 mod secret;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Id, Key, Margin, Rect, Sense, Stroke,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Galley, Id, Key, Margin, Rect, Sense, Stroke,
     StrokeKind, TextFormat, TextureHandle, Ui, Vec2,
 };
 use zeroize::Zeroize;
@@ -27,10 +30,15 @@ use crate::ipc::{self, Request};
 use crate::store::{self, Entry, EntryKind, FileStamp, History, Secret, Vault};
 use crate::ui::emoji::{self, EmojiRenderer};
 use crate::ui::icons::{self, Icon};
+use crate::ui::motion::{self, mix};
 use crate::ui::{medium, regular, with_alpha, Palette};
 use crate::{hypr, imaging, paths, util};
 
 const PAD: f32 = 12.0;
+/// How long a removed card takes to fold away.
+const LEAVE_TIME: f32 = 0.24;
+/// Gap between cards.
+const GAP: f32 = 6.0;
 
 pub fn run() -> eframe::Result {
     let pid = std::process::id();
@@ -126,6 +134,35 @@ enum Work {
     Opened { secret: Secret, mode: UnlockMode, result: Result<Plain, CryptoError> },
 }
 
+/// A card on its way out, and what happens once it's gone.
+struct Leaving {
+    id: String,
+    at: Instant,
+    op: LeaveOp,
+}
+
+enum LeaveOp {
+    RemoveEntry,
+    DeleteSecret { title: String },
+}
+
+/// How far along a card's entrance, arrival and exit animations are.
+#[derive(Clone, Copy)]
+struct CardMotion {
+    /// Opening stagger, 0 → 1.
+    enter: f32,
+    /// Height share it takes up, 0 → 1 (grows in, folds away).
+    size: f32,
+    /// Exit, 0 → 1.
+    leave: f32,
+}
+
+impl CardMotion {
+    fn opacity(&self) -> f32 {
+        self.enter * self.size * (1.0 - self.leave)
+    }
+}
+
 enum Action {
     CopyEntry(String),
     Remove(String),
@@ -149,13 +186,37 @@ struct Popup {
     history_stamp: Option<FileStamp>,
     vault: Rc<Vault>,
     vault_stamp: Option<FileStamp>,
-    last_poll: Instant,
+
+    /// Set by the watcher thread when history or vault change on disk.
+    files_changed: Arc<AtomicBool>,
 
     thumbs: HashMap<String, Thumb>,
+    /// When each thumbnail arrived, so it can fade in.
+    thumb_born: HashMap<String, Instant>,
+    thumb_tx: Sender<(String, PathBuf)>,
+    thumb_rx: Receiver<(String, Option<image::RgbaImage>)>,
+    thumb_pending: HashSet<String>,
     gif_rx: Receiver<(String, Option<imaging::GifFrames>)>,
-    gif_tx: std::sync::mpsc::Sender<(String, Option<imaging::GifFrames>)>,
-    gif_pending: std::collections::HashSet<String>,
+    gif_tx: Sender<(String, Option<imaging::GifFrames>)>,
+    gif_pending: HashSet<String>,
     started: Instant,
+    /// Laid-out text previews, so a frame doesn't rebuild them.
+    galleys: HashMap<String, Arc<Galley>>,
+
+    /// Cards stagger in from here (popup opened, list cleared).
+    list_epoch: Instant,
+    /// Last tab change: when, and which way the content slides (-1 / +1).
+    tab_changed: Option<(Instant, f32)>,
+    /// Cards folding away before their item is really removed.
+    leaving: Vec<Leaving>,
+    /// "Clear all" in progress: every card slides out, then the list clears.
+    clearing: Option<Instant>,
+    /// Items that showed up while the popup was open: they grow in.
+    appeared: HashMap<String, Instant>,
+    /// When the current dialog opened (it scales in).
+    dialog_at: Instant,
+    /// Arrow keys moved the selection: bring it into view.
+    scroll_to_selected: bool,
 
     emoji: EmojiRenderer,
     emoji_query: String,
@@ -196,6 +257,9 @@ impl Popup {
         crate::ui::apply_style(ctx, &pal, &settings);
         let tab = if settings.remember_tab { settings.last_tab } else { settings.start_tab };
         let (gif_tx, gif_rx) = channel();
+        let (thumb_tx, thumb_rx) = spawn_thumb_loader(ctx.clone());
+        let files_changed = Arc::new(AtomicBool::new(false));
+        spawn_file_watcher(ctx.clone(), Arc::clone(&files_changed));
         Self {
             pal,
             tab,
@@ -203,13 +267,25 @@ impl Popup {
             history: Rc::new(History::load()),
             vault_stamp: store::secrets_stamp(),
             vault: Rc::new(Vault::load()),
-            last_poll: Instant::now(),
+            files_changed,
             thumbs: HashMap::new(),
+            thumb_born: HashMap::new(),
+            thumb_tx,
+            thumb_rx,
+            thumb_pending: HashSet::new(),
             gif_rx,
             gif_tx,
             gif_pending: Default::default(),
             started: Instant::now(),
-            emoji: EmojiRenderer::new(),
+            galleys: HashMap::new(),
+            list_epoch: Instant::now(),
+            tab_changed: None,
+            leaving: Vec::new(),
+            clearing: None,
+            appeared: HashMap::new(),
+            dialog_at: Instant::now(),
+            scroll_to_selected: false,
+            emoji: EmojiRenderer::new(ctx),
             emoji_query: String::new(),
             emoji_recent: store::load_recent_emoji(),
             emoji_scroll_to: None,
@@ -247,11 +323,12 @@ impl Popup {
         self.toast = Some((msg.into(), Instant::now(), error));
     }
 
+    /// Reload what the watcher thread saw change. No timer: an idle popup
+    /// doesn't repaint.
     fn poll_files(&mut self) {
-        if self.last_poll.elapsed() < Duration::from_millis(400) {
+        if !self.files_changed.swap(false, Ordering::Relaxed) {
             return;
         }
-        self.last_poll = Instant::now();
         if store::history_stamp() != self.history_stamp {
             self.reload_history();
         }
@@ -263,17 +340,134 @@ impl Popup {
     /// Re-read the history and drop caches of entries that are gone.
     fn reload_history(&mut self) {
         self.history_stamp = store::history_stamp();
+        let old: HashSet<String> = self.history.entries.iter().map(|e| e.id.clone()).collect();
         self.history = Rc::new(History::load());
+        let now = Instant::now();
+        for e in &self.history.entries {
+            if !old.contains(&e.id) {
+                self.appeared.insert(e.id.clone(), now);
+            }
+        }
         let ids: HashSet<&str> = self.history.entries.iter().map(|e| e.id.as_str()).collect();
         self.thumbs.retain(|k, _| ids.contains(k.as_str()));
+        self.thumb_born.retain(|k, _| ids.contains(k.as_str()));
         self.heights.retain(|k, _| ids.contains(k.as_str()));
+        self.galleys.retain(|k, _| ids.contains(k.as_str()));
+        self.forget_settled_arrivals();
         self.clamp_selection();
     }
 
     fn reload_vault(&mut self) {
         self.vault_stamp = store::secrets_stamp();
+        let old: HashSet<String> = self.vault.secrets.iter().map(|s| s.id.clone()).collect();
         self.vault = Rc::new(Vault::load());
+        let now = Instant::now();
+        for s in &self.vault.secrets {
+            if !old.contains(&s.id) {
+                self.appeared.insert(s.id.clone(), now);
+            }
+        }
+        self.forget_settled_arrivals();
         self.clamp_selection();
+    }
+
+    fn forget_settled_arrivals(&mut self) {
+        self.appeared.retain(|_, at| !motion::finished(*at, motion::SLOW));
+    }
+
+    /// Switch tabs, sliding the new one in from the side it sits on.
+    fn set_tab(&mut self, tab: Tab) {
+        if tab == self.tab {
+            return;
+        }
+        let order = |t: Tab| match t {
+            Tab::Clipboard => 0.0,
+            Tab::Secret => 1.0,
+            Tab::Emoji => 2.0,
+        };
+        let dir: f32 = if order(tab) > order(self.tab) { 1.0 } else { -1.0 };
+        self.tab = tab;
+        self.selected = None;
+        self.skin_picker = false;
+        self.tab_changed = Some((Instant::now(), dir));
+    }
+
+    /// Start folding a card away; `op` runs once it's gone.
+    fn leave(&mut self, id: String, op: LeaveOp) {
+        if self.leaving.iter().any(|l| l.id == id) {
+            return;
+        }
+        self.leaving.push(Leaving { id, at: Instant::now(), op });
+        if !motion::enabled() {
+            self.finish_leaving();
+        }
+    }
+
+    /// Run the removals whose cards have finished folding away.
+    fn finish_leaving(&mut self) {
+        let (done, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.leaving).into_iter().partition(|l| motion::finished(l.at, LEAVE_TIME));
+        self.leaving = rest;
+        for l in done {
+            match l.op {
+                LeaveOp::RemoveEntry => {
+                    match History::mutate(|h| h.remove(&l.id)) {
+                        Ok(Some(e)) => e.delete_files(false),
+                        Ok(None) => {}
+                        Err(e) => self.toast(format!("Couldn't remove it: {e}"), true),
+                    }
+                    self.reload_history();
+                }
+                LeaveOp::DeleteSecret { title } => {
+                    let id = l.id.clone();
+                    match Vault::mutate(|v| v.secrets.retain(|s| s.id != id)) {
+                        Ok(()) => self.toast(format!("Deleted {title}"), false),
+                        Err(e) => self.toast(format!("Couldn't delete: {e}"), true),
+                    }
+                    self.reload_vault();
+                }
+            }
+        }
+        if let Some(at) = self.clearing {
+            let n = self.history.entries.len().min(12) as f32;
+            if motion::finished(at, LEAVE_TIME + n * 0.025) {
+                self.clearing = None;
+                match History::mutate(|h| std::mem::take(&mut h.entries)) {
+                    Ok(removed) => removed.iter().for_each(|e| e.delete_files(false)),
+                    Err(e) => self.toast(format!("Couldn't clear the history: {e}"), true),
+                }
+                self.reload_history();
+                self.selected = None;
+                self.list_epoch = Instant::now();
+            }
+        }
+    }
+
+    /// Where card `i` (id `id`) is in its entrance / arrival / exit.
+    fn card_motion(&self, ctx: &egui::Context, id: &str, i: usize) -> CardMotion {
+        let enter = motion::ease_out_cubic(motion::since(
+            ctx,
+            self.list_epoch,
+            i.min(10) as f32 * 0.03,
+            motion::SLOW,
+        ));
+        let size = match self.appeared.get(id) {
+            Some(at) => motion::ease_out_cubic(motion::since(ctx, *at, 0.0, motion::SLOW)),
+            None => 1.0,
+        };
+        let mut leave = 0.0;
+        if let Some(l) = self.leaving.iter().find(|l| l.id == id) {
+            leave = motion::ease_in_out_cubic(motion::since(ctx, l.at, 0.0, LEAVE_TIME));
+        }
+        if let Some(at) = self.clearing {
+            let t = motion::ease_in_out_cubic(motion::since(ctx, at, i.min(12) as f32 * 0.025, LEAVE_TIME));
+            leave = leave.max(t);
+        }
+        CardMotion { enter, size: size * (1.0 - leave), leave }
+    }
+
+    fn is_leaving(&self, id: &str) -> bool {
+        self.clearing.is_some() || self.leaving.iter().any(|l| l.id == id)
     }
 
     fn clamp_selection(&mut self) {
@@ -353,6 +547,19 @@ impl eframe::App for Popup {
         let _ = &frame;
         self.poll_files();
         self.poll_work(ctx);
+        self.finish_leaving();
+        while let Ok((id, img)) = self.thumb_rx.try_recv() {
+            self.thumb_pending.remove(&id);
+            if matches!(self.thumbs.get(&id), Some(Thumb::Gif(..))) {
+                continue;
+            }
+            let thumb = match img {
+                Some(img) => Thumb::Still(crate::ui::texture_from_rgba(ctx, &format!("thumb-{id}"), &img)),
+                None => Thumb::Failed,
+            };
+            self.thumb_born.entry(id.clone()).or_insert_with(Instant::now);
+            self.thumbs.insert(id, thumb);
+        }
         while let Ok((id, frames)) = self.gif_rx.try_recv() {
             self.gif_pending.remove(&id);
             let thumb = match frames {
@@ -368,12 +575,12 @@ impl eframe::App for Popup {
                         .collect();
                     Thumb::Gif(texs, total)
                 }
-                // Not decodable as an animation: keep the still thumbnail.
-                None => match self.thumbs.remove(&id) {
-                    Some(still @ Thumb::Still(_)) => still,
-                    _ => Thumb::Failed,
-                },
+                // Not decodable as an animation: keep the still thumbnail
+                // (or wait for it).
+                None if self.thumbs.contains_key(&id) || self.thumb_pending.contains(&id) => continue,
+                None => Thumb::Failed,
             };
+            self.thumb_born.entry(id.clone()).or_insert_with(Instant::now);
             self.thumbs.insert(id, thumb);
         }
 
@@ -389,7 +596,10 @@ impl eframe::App for Popup {
         {
             self.close();
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
+        // Keep "2m ago" honest without redrawing an idle popup constantly.
+        if self.settings.show_timestamps {
+            ctx.request_repaint_after(Duration::from_secs(15));
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -400,15 +610,32 @@ impl eframe::App for Popup {
         self.paint_background(ui, full);
         self.keyboard(&ctx);
 
-        let inner = full.shrink2(vec2(0.0, 0.0));
         let mut content =
-            ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(Align::Min)));
+            ui.new_child(egui::UiBuilder::new().max_rect(full).layout(egui::Layout::top_down(Align::Min)));
         self.top_bar(&mut content);
-        match self.tab {
-            Tab::Clipboard => self.clipboard_tab(&mut content),
-            Tab::Secret => self.secret_tab(&mut content),
-            Tab::Emoji => self.emoji_tab(&mut content),
-        }
+
+        // The tab's content slides in from the side of the tab it came from.
+        let (dx, fade) = match self.tab_changed {
+            Some((at, dir)) => {
+                let t = motion::ease_out_quint(motion::since(&ctx, at, 0.0, motion::NORMAL + 0.06));
+                if t >= 1.0 {
+                    self.tab_changed = None;
+                }
+                ((1.0 - t) * dir * 26.0, t)
+            }
+            None => (0.0, 1.0),
+        };
+        let body = Rect::from_min_max(content.cursor().min, full.max);
+        let mut body_ui = content
+            .new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(Align::Min)));
+        let slide = egui::emath::TSTransform::from_translation(vec2(dx, 0.0));
+        body_ui.set_clip_rect(motion::clip_for(slide, body.intersect(content.clip_rect())));
+        body_ui.multiply_opacity(fade);
+        body_ui.with_visual_transform(slide, |ui| match self.tab {
+            Tab::Clipboard => self.clipboard_tab(ui),
+            Tab::Secret => self.secret_tab(ui),
+            Tab::Emoji => self.emoji_tab(ui),
+        });
 
         self.dialogs(&ctx);
         self.paint_toast(ui, full);
@@ -459,6 +686,45 @@ impl Popup {
 }
 
 // ---------------------------------------------------------------------------
+// Background threads
+
+/// Watch the history and vault files and wake the UI only when one changes,
+/// instead of redrawing on a timer to check.
+fn spawn_file_watcher(ctx: egui::Context, changed: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let mut stamps = (store::history_stamp(), store::secrets_stamp());
+        loop {
+            std::thread::sleep(Duration::from_millis(300));
+            let now = (store::history_stamp(), store::secrets_stamp());
+            if now != stamps {
+                stamps = now;
+                changed.store(true, Ordering::Relaxed);
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
+type ThumbResult = (String, Option<image::RgbaImage>);
+
+/// Decode thumbnails off the UI thread, so opening a history full of images
+/// never stalls the first frame. They fade in as they arrive.
+fn spawn_thumb_loader(ctx: egui::Context) -> (Sender<(String, PathBuf)>, Receiver<ThumbResult>) {
+    let (job_tx, job_rx) = channel::<(String, PathBuf)>();
+    let (done_tx, done_rx) = channel();
+    std::thread::spawn(move || {
+        for (id, path) in job_rx {
+            let img = image::open(&path).ok().map(|i| i.to_rgba8());
+            if done_tx.send((id, img)).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+    (job_tx, done_rx)
+}
+
+// ---------------------------------------------------------------------------
 // Helpers shared by the tabs
 
 fn image_display_size(img: Vec2, max_w: f32) -> Vec2 {
@@ -470,8 +736,9 @@ fn image_display_size(img: Vec2, max_w: f32) -> Vec2 {
 fn menu_item(ui: &mut Ui, pal: &Palette, icon: Icon, label: &str, danger: bool) -> bool {
     let w = ui.available_width().max(180.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 4, pal.subtle_hover);
+    let h = motion::hover(ui.ctx(), resp.id.with("hover"), resp.hovered());
+    if h > 0.0 {
+        ui.painter().rect_filled(rect, 4, pal.subtle_hover.gamma_multiply(h));
     }
     let color = if danger { pal.danger } else { pal.text };
     icons::paint(

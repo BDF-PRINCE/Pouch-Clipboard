@@ -3,6 +3,8 @@
 
 use super::*;
 
+const TAB_W: f32 = 42.0;
+
 impl Popup {
     pub(super) fn paint_background(&self, ui: &Ui, rect: Rect) {
         let p = ui.painter();
@@ -33,7 +35,32 @@ impl Popup {
                 p.rect_filled(rect, r, pal.panel);
             }
         }
+        // Ambient light: a soft accent glow that drifts to sit above the active tab.
+        let ctx = ui.ctx();
+        let glow_x =
+            motion::tween(ctx, Id::unique("popup-glow-x"), self.tab_x(), 0.5, motion::ease_in_out_cubic);
+        let opened = motion::ease_out_cubic(motion::since(ctx, self.started, 0.05, 0.6));
+        let strength = if pal.dark { 0.16 } else { 0.10 } * opened;
+        motion::glow(
+            p,
+            rect,
+            self.settings.corner_radius,
+            pos2(rect.left() + glow_x, rect.top() - 30.0),
+            vec2(rect.width() * 0.62, 150.0),
+            with_alpha(pal.accent, strength),
+        );
         p.rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0, pal.stroke), StrokeKind::Inside);
+    }
+
+    /// Center x of the active tab button, relative to the popup's left edge.
+    fn tab_x(&self) -> f32 {
+        let i = match self.tab {
+            Tab::Clipboard => 0.0,
+            Tab::Secret => 1.0,
+            Tab::Emoji => 2.0,
+        };
+        // Bar inset + half a button, then one button + item spacing per tab.
+        8.0 + TAB_W / 2.0 + i * (TAB_W + 8.0)
     }
 
     pub(super) fn top_bar(&mut self, ui: &mut Ui) {
@@ -49,24 +76,49 @@ impl Popup {
             (Tab::Secret, Icon::Lock, "Secret"),
             (Tab::Emoji, Icon::Smiley, "Emoji"),
         ];
+        let ctx = ui.ctx().clone();
+        // The selection (card + accent pill) glides between tabs; the pill
+        // stretches while it travels, like Windows 11's.
+        let active_x = bar_ui.cursor().min.x + (self.tab_x() - 8.0 - TAB_W / 2.0);
+        let sel_x = motion::tween(
+            &ctx,
+            Id::unique("tab-sel-x"),
+            active_x,
+            motion::NORMAL + 0.04,
+            motion::ease_out_cubic,
+        );
+        let travel = (sel_x - active_x).abs();
+        let first = bar_ui.cursor().min;
+        let sel_rect = Rect::from_min_size(
+            pos2(sel_x, first.y + (bar_ui.available_height() - 34.0) / 2.0),
+            vec2(TAB_W, 34.0),
+        );
+        bar_ui.painter().rect_filled(sel_rect, 4, pal.card);
+        let pill_w = 16.0 + (travel * 0.6).min(26.0);
+        let pill =
+            Rect::from_center_size(pos2(sel_rect.center().x, sel_rect.bottom() - 1.5), vec2(pill_w, 3.0));
+        bar_ui.painter().rect_filled(pill, 2, pal.accent);
+
+        let mut picked = None;
         for (tab, icon, label) in tabs {
-            let (rect, resp) = bar_ui.allocate_exact_size(vec2(42.0, 34.0), Sense::click());
+            let (rect, resp) = bar_ui.allocate_exact_size(vec2(TAB_W, 34.0), Sense::click());
             let active = self.tab == tab;
-            if resp.hovered() || active {
-                bar_ui.painter().rect_filled(rect, 4, if active { pal.card } else { pal.subtle_hover });
+            let h = motion::hover(&ctx, resp.id.with("hover"), resp.hovered() && !active);
+            if h > 0.0 {
+                bar_ui.painter().rect_filled(rect, 4, pal.subtle_hover.gamma_multiply(h));
             }
-            let ir = Rect::from_center_size(rect.center() - vec2(0.0, 1.0), vec2(18.0, 18.0));
-            icons::paint(bar_ui.painter(), ir, icon, if active { pal.text } else { pal.text2 });
-            if active {
-                let pill =
-                    Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 1.5), vec2(16.0, 3.0));
-                bar_ui.painter().rect_filled(pill, 2, pal.accent);
-            }
+            let on = motion::presence(&ctx, resp.id.with("on"), active, motion::NORMAL);
+            let press = motion::hover(&ctx, resp.id.with("press"), resp.is_pointer_button_down_on());
+            let size = 18.0 * (1.0 - 0.12 * press) * (1.0 + 0.06 * on);
+            let ir = Rect::from_center_size(rect.center() - vec2(0.0, 1.0 + on), vec2(size, size));
+            icons::paint(bar_ui.painter(), ir, icon, mix(pal.text2, pal.text, on));
             if resp.clicked() {
-                self.tab = tab;
-                self.selected = None;
+                picked = Some(tab);
             }
             resp.on_hover_text(label);
+        }
+        if let Some(t) = picked {
+            self.set_tab(t);
         }
 
         bar_ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -119,8 +171,7 @@ impl Popup {
             return;
         }
         if let Some(t) = tabs {
-            self.tab = t;
-            self.selected = None;
+            self.set_tab(t);
         }
         let len = match self.tab {
             Tab::Clipboard => self.history.entries.len(),
@@ -135,6 +186,9 @@ impl Popup {
         }
         if up {
             self.selected = Some(self.selected.map(|s| s.saturating_sub(1)).unwrap_or(0));
+        }
+        if up || down {
+            self.scroll_to_selected = true;
         }
         if let Some(sel) = self.selected {
             if enter {
@@ -169,6 +223,15 @@ impl Popup {
         let tw = galley.size().x;
         p.galley(tpos, galley, self.pal.text);
         if let Some(n) = count {
+            // The count rolls smoothly when items come and go.
+            let shown = motion::tween(
+                ui.ctx(),
+                Id::unique(("count", title)),
+                n as f32,
+                motion::NORMAL,
+                motion::ease_out_cubic,
+            );
+            let n = shown.round() as usize;
             let txt = p.layout_no_wrap(n.to_string(), regular(11.0), self.pal.text2);
             let bw = txt.size().x + 12.0;
             let badge =
@@ -188,8 +251,9 @@ impl Popup {
             vec2(g.size().x + 16.0, 28.0),
         );
         let resp = ui.interact(r, ui.scope_id().with(label), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(r, 4, self.pal.subtle_hover);
+        let h = motion::hover(ui.ctx(), resp.id.with("hover"), resp.hovered());
+        if h > 0.0 {
+            ui.painter().rect_filled(r, 4, self.pal.subtle_hover.gamma_multiply(h));
         }
         ui.painter().galley(r.center() - g.size() / 2.0, g, self.pal.text);
         resp

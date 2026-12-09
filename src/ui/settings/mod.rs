@@ -23,6 +23,7 @@ use crate::ipc::{self, Request};
 use crate::store::{self, FileStamp, History, Vault};
 use crate::ui::emoji::EmojiRenderer;
 use crate::ui::icons::{self, Icon};
+use crate::ui::motion::{self, mix};
 use crate::ui::{medium, regular, with_alpha, Palette};
 use crate::{hypr, imaging, paths, util};
 
@@ -89,6 +90,12 @@ struct SettingsApp {
     saved: Settings,
     page: Page,
     pal: Palette,
+    /// A theme / accent change morphs from `pal_from` to `pal_to`.
+    pal_from: Palette,
+    pal_to: Palette,
+    pal_since: Option<Instant>,
+    /// When the current page was opened (it slides in).
+    page_at: Instant,
     dirty_since: Option<Instant>,
     status: Option<(String, Instant)>,
     bg_thumbs: HashMap<String, Option<TextureHandle>>,
@@ -98,9 +105,9 @@ struct SettingsApp {
     export_rx: Option<Receiver<Option<PathBuf>>>,
     conflicts: (String, Vec<String>),
     daemon_ok: bool,
-    last_check: Instant,
-    /// Numbers shown on the pages, refreshed on a timer instead of every frame.
+    /// Numbers shown on the pages, refreshed by a background thread.
     stats: Stats,
+    poll_rx: Receiver<Poll>,
     settings_stamp: Option<FileStamp>,
     confirm_clear: Option<Instant>,
     emoji: EmojiRenderer,
@@ -110,6 +117,7 @@ struct SettingsApp {
 }
 
 /// Facts about the data on disk, read every couple of seconds.
+#[derive(Clone, PartialEq)]
 struct Stats {
     history_items: usize,
     image_bytes: u64,
@@ -131,6 +139,41 @@ impl Stats {
     }
 }
 
+/// What the background poller saw: service state, data stats and the
+/// settings file's stamp (so outside edits get picked up).
+#[derive(Clone, PartialEq)]
+struct Poll {
+    daemon_ok: bool,
+    stats: Stats,
+    settings_stamp: Option<FileStamp>,
+}
+
+/// Check the service, read history / vault stats and stat the settings file
+/// every two seconds on a thread, waking the UI only when something changed.
+/// (They used to run on the UI thread, parsing the whole history each time.)
+fn spawn_poller(ctx: egui::Context) -> Receiver<Poll> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut last: Option<Poll> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let now = Poll {
+                daemon_ok: ipc::daemon_running(),
+                stats: Stats::read(),
+                settings_stamp: store::file_stamp(&paths::settings_file()),
+            };
+            if last.as_ref() != Some(&now) {
+                if tx.send(now.clone()).is_err() {
+                    break;
+                }
+                last = Some(now);
+                ctx.request_repaint();
+            }
+        }
+    });
+    rx
+}
+
 impl SettingsApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::ui::install_fonts(&cc.egui_ctx);
@@ -147,6 +190,10 @@ impl SettingsApp {
                 .map(|(p, _, _)| *p)
                 .unwrap_or(Page::Appearance),
             pal,
+            pal_from: pal,
+            pal_to: pal,
+            pal_since: None,
+            page_at: Instant::now(),
             dirty_since: None,
             status: None,
             bg_thumbs: HashMap::new(),
@@ -156,11 +203,11 @@ impl SettingsApp {
             export_rx: None,
             conflicts: (String::new(), Vec::new()),
             daemon_ok: ipc::daemon_running(),
-            last_check: Instant::now(),
             stats: Stats::read(),
+            poll_rx: spawn_poller(cc.egui_ctx.clone()),
             settings_stamp: store::file_stamp(&paths::settings_file()),
             confirm_clear: None,
-            emoji: EmojiRenderer::new(),
+            emoji: EmojiRenderer::new(&cc.egui_ctx),
             hyprland: hypr::available(),
             logo: logo_texture(&cc.egui_ctx, s_accent),
         }
@@ -191,10 +238,16 @@ impl SettingsApp {
         self.stats = Stats::read();
     }
 
+    fn open_page(&mut self, page: Page) {
+        if page != self.page {
+            self.page = page;
+            self.page_at = Instant::now();
+        }
+    }
+
     /// Pick up changes another process saved (the popup's skin tone), unless
     /// there are unsaved edits here; those get merged when they're saved.
-    fn reload_if_changed_on_disk(&mut self) {
-        let stamp = store::file_stamp(&paths::settings_file());
+    fn reload_if_changed_on_disk(&mut self, stamp: Option<FileStamp>) {
         if stamp == self.settings_stamp || self.dirty_since.is_some() {
             return;
         }
@@ -218,10 +271,15 @@ impl eframe::App for SettingsApp {
                 || self.s.accent != self.saved.accent
                 || self.s.card_opacity != self.saved.card_opacity
                 || self.s.panel_opacity != self.saved.panel_opacity
-                || self.s.font_scale != self.saved.font_scale;
+                || self.s.font_scale != self.saved.font_scale
+                || self.s.animations != self.saved.animations;
             if style_changed {
-                self.logo = logo_texture(ctx, Palette::from_settings(&self.s).accent);
-                self.pal = Palette::from_settings(&self.s);
+                let target = Palette::from_settings(&self.s);
+                self.logo = logo_texture(ctx, target.accent);
+                // Morph from whatever is on screen now to the new colors.
+                self.pal_from = self.pal;
+                self.pal_to = target;
+                self.pal_since = Some(Instant::now());
                 crate::ui::apply_style(ctx, &self.pal, &self.s);
             }
             if self.dirty_since.is_none() {
@@ -234,11 +292,18 @@ impl eframe::App for SettingsApp {
             }
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if self.last_check.elapsed() > Duration::from_secs(2) {
-            self.last_check = Instant::now();
-            self.daemon_ok = ipc::daemon_running();
-            self.refresh_stats();
-            self.reload_if_changed_on_disk();
+        if let Some(at) = self.pal_since {
+            let t = motion::ease_in_out_cubic(motion::since(ctx, at, 0.0, 0.4));
+            self.pal = Palette::lerp(&self.pal_from, &self.pal_to, t);
+            crate::ui::apply_style(ctx, &self.pal, &self.s);
+            if t >= 1.0 {
+                self.pal_since = None;
+            }
+        }
+        while let Ok(poll) = self.poll_rx.try_recv() {
+            self.daemon_ok = poll.daemon_ok;
+            self.stats = poll.stats;
+            self.reload_if_changed_on_disk(poll.settings_stamp);
         }
         if let Some(rx) = &self.file_rx {
             if let Ok(res) = rx.try_recv() {
@@ -263,7 +328,6 @@ impl eframe::App for SettingsApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        ctx.request_repaint_after(Duration::from_secs(1));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -283,6 +347,15 @@ impl eframe::App for SettingsApp {
             Color32::from_rgba_unmultiplied(243, 243, 243, 240)
         };
         ui.painter().rect_filled(full, radius, bg);
+        // Ambient accent light from the top-left, behind the logo and nav.
+        motion::glow(
+            ui.painter(),
+            full,
+            self.s.corner_radius,
+            pos2(full.left() + 150.0, full.top() - 60.0),
+            vec2(560.0, 300.0),
+            with_alpha(pal.accent, if pal.dark { 0.13 } else { 0.08 }),
+        );
         ui.painter().rect_stroke(full.shrink(0.5), radius, Stroke::new(1.0, pal.stroke), StrokeKind::Inside);
 
         // Title bar (drag to move)
@@ -305,14 +378,15 @@ impl eframe::App for SettingsApp {
         );
         let close_rect = Rect::from_min_size(pos2(title.right() - 50.0, title.top() + 6.0), vec2(44.0, 34.0));
         let close = ui.interact(close_rect, ui.scope_id().with("close"), Sense::click());
-        if close.hovered() {
-            ui.painter().rect_filled(close_rect, 4, Color32::from_rgb(196, 43, 28));
+        let ch = motion::hover(ui.ctx(), close.id.with("hover"), close.hovered());
+        if ch > 0.0 {
+            ui.painter().rect_filled(close_rect, 4, Color32::from_rgb(196, 43, 28).gamma_multiply(ch));
         }
         icons::paint(
             ui.painter(),
             Rect::from_center_size(close_rect.center(), vec2(14.0, 14.0)),
             Icon::Close,
-            if close.hovered() { Color32::WHITE } else { pal.text },
+            mix(pal.text, Color32::WHITE, ch),
         );
         if close.clicked() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -327,46 +401,67 @@ impl eframe::App for SettingsApp {
         // Page
         let content = Rect::from_min_max(pos2(nav.right(), title.bottom()), full.max);
         let mut page_ui = ui.new_child(egui::UiBuilder::new().max_rect(content));
-        egui::ScrollArea::vertical().id_salt(("page", self.page as u8)).auto_shrink([false, false]).show(
-            &mut page_ui,
-            |ui| {
-                Frame::NONE.inner_margin(Margin { left: 16, right: 36, top: 4, bottom: 36 }).show(ui, |ui| {
-                    ui.set_max_width(ui.available_width().min(820.0));
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    match self.page {
-                        Page::Appearance => self.page_appearance(ui),
-                        Page::Background => self.page_background(ui),
-                        Page::Clipboard => self.page_clipboard(ui),
-                        Page::Secret => self.page_secret(ui),
-                        Page::Emoji => self.page_emoji(ui),
-                        Page::Shortcuts => self.page_shortcuts(ui),
-                        Page::Startup => self.page_startup(ui),
-                        Page::About => self.page_about(ui),
-                    }
-                });
-            },
-        );
+        // A new page rises into place as it fades in.
+        let enter = motion::ease_out_quint(motion::since(ui.ctx(), self.page_at, 0.0, motion::SLOW));
+        page_ui.multiply_opacity(enter);
+        let rise = egui::emath::TSTransform::from_translation(vec2(0.0, (1.0 - enter) * 18.0));
+        page_ui.with_visual_transform(rise, |page_ui| {
+            egui::ScrollArea::vertical().id_salt(("page", self.page as u8)).auto_shrink([false, false]).show(
+                page_ui,
+                |ui| {
+                    Frame::NONE.inner_margin(Margin { left: 16, right: 36, top: 4, bottom: 36 }).show(
+                        ui,
+                        |ui| {
+                            ui.set_max_width(ui.available_width().min(820.0));
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            match self.page {
+                                Page::Appearance => self.page_appearance(ui),
+                                Page::Background => self.page_background(ui),
+                                Page::Clipboard => self.page_clipboard(ui),
+                                Page::Secret => self.page_secret(ui),
+                                Page::Emoji => self.page_emoji(ui),
+                                Page::Shortcuts => self.page_shortcuts(ui),
+                                Page::Startup => self.page_startup(ui),
+                                Page::About => self.page_about(ui),
+                            }
+                        },
+                    );
+                },
+            )
+        });
 
-        // Status toast
+        // Status toast: glides in from the right, fades out.
         if let Some((msg, at)) = &self.status {
             let t = at.elapsed().as_secs_f32();
-            if t < 2.5 {
-                let a = if t > 2.0 { (2.5 - t) / 0.5 } else { 1.0 };
+            if t < 2.6 {
+                let slide = motion::spring((t / 0.5).min(1.0));
+                let a = (t / 0.12).min(1.0) * if t > 2.1 { (2.6 - t) / 0.5 } else { 1.0 };
                 let p = ui.painter();
-                let g = p.layout_no_wrap(msg.clone(), regular(12.5), with_alpha(pal.text, a));
-                let r = Rect::from_min_size(
-                    pos2(full.right() - g.size().x - 48.0, full.bottom() - 46.0),
-                    g.size() + vec2(32.0, 14.0),
+                let g = p.layout_no_wrap(msg.clone(), regular(12.5), pal.text);
+                let size = g.size() + vec2(36.0, 16.0);
+                let x = full.right() - size.x - 16.0 + (1.0 - slide) * (size.x * 0.6 + 24.0);
+                let r = Rect::from_min_size(pos2(x, full.bottom() - 48.0), size);
+                p.rect_filled(r, 8, pal.menu.gamma_multiply(a));
+                motion::glow(
+                    p,
+                    r,
+                    8.0,
+                    pos2(r.left() + 14.0, r.center().y),
+                    vec2(70.0, 36.0),
+                    with_alpha(pal.accent, 0.2 * a),
                 );
-                p.rect_filled(r, 6, with_alpha(pal.menu, a));
-                p.rect_stroke(r, 6, Stroke::new(1.0, with_alpha(pal.stroke, a)), StrokeKind::Inside);
+                p.rect_stroke(r, 8, Stroke::new(1.0, pal.stroke.gamma_multiply(a)), StrokeKind::Inside);
                 icons::paint(
                     p,
-                    Rect::from_center_size(pos2(r.left() + 14.0, r.center().y), vec2(12.0, 12.0)),
+                    Rect::from_center_size(pos2(r.left() + 15.0, r.center().y), vec2(12.0, 12.0)),
                     Icon::Check,
-                    with_alpha(pal.accent, a),
+                    pal.accent.gamma_multiply(a),
                 );
-                p.galley(r.min + vec2(24.0, 7.0), g, pal.text);
+                p.galley(
+                    pos2(r.left() + 27.0, r.center().y - g.size().y / 2.0),
+                    g,
+                    pal.text.gamma_multiply(a),
+                );
                 ui.ctx().request_repaint();
             } else {
                 self.status = None;

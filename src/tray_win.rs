@@ -194,9 +194,9 @@ unsafe fn show_menu(hwnd: HWND) {
         ID_PAUSE,
         wide("Pause recording").as_ptr(),
     );
-    AppendMenuW(menu, MF_STRING, ID_CLEAR, wide("Clear clipboard history").as_ptr());
+    AppendMenuW(menu, MF_STRING, ID_CLEAR, wide("Clear history").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-    AppendMenuW(menu, MF_STRING, ID_QUIT, wide("Quit Pouch").as_ptr());
+    AppendMenuW(menu, MF_STRING, ID_QUIT, wide("Quit").as_ptr());
 
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);

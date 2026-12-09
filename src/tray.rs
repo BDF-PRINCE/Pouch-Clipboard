@@ -55,14 +55,12 @@ impl ksni::Tray for PouchTray {
         vec![
             StandardItem {
                 label: "Open clipboard".into(),
-                icon_name: "edit-paste".into(),
                 activate: Box::new(|t: &mut Self| (t.cb)(TrayEvent::Toggle)),
                 ..Default::default()
             }
             .into(),
             StandardItem {
                 label: "Settings".into(),
-                icon_name: "preferences-system".into(),
                 activate: Box::new(|t: &mut Self| (t.cb)(TrayEvent::Settings)),
                 ..Default::default()
             }
@@ -79,16 +77,14 @@ impl ksni::Tray for PouchTray {
             }
             .into(),
             StandardItem {
-                label: "Clear clipboard history".into(),
-                icon_name: "edit-clear-history".into(),
+                label: "Clear history".into(),
                 activate: Box::new(|t: &mut Self| (t.cb)(TrayEvent::ClearHistory)),
                 ..Default::default()
             }
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Quit Pouch".into(),
-                icon_name: "application-exit".into(),
+                label: "Quit".into(),
                 activate: Box::new(|t: &mut Self| (t.cb)(TrayEvent::Quit)),
                 ..Default::default()
             }
