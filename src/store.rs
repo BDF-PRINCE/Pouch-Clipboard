@@ -82,8 +82,15 @@ pub struct Entry {
     pub id: String,
     pub created: i64,
     pub hash: String,
+    /// Pinned entries survive "Clear all" and the history limit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
     #[serde(flatten)]
     pub kind: EntryKind,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Entry {
@@ -202,12 +209,36 @@ impl History {
         self.bump_where(|e| e.id == id)
     }
 
-    /// Enforce the history limit (0 = unlimited). Returns the dropped entries.
+    /// Enforce the history limit (0 = unlimited) on unpinned entries; pinned
+    /// ones are always kept and don't count. Returns the dropped entries.
     pub fn truncate(&mut self, max: usize) -> Vec<Entry> {
-        if max == 0 || self.entries.len() <= max {
+        if max == 0 || self.entries.iter().filter(|e| !e.pinned).count() <= max {
             return Vec::new();
         }
-        self.entries.split_off(max)
+        let mut unpinned = 0;
+        let (keep, dropped) = std::mem::take(&mut self.entries).into_iter().partition(|e| {
+            if e.pinned {
+                return true;
+            }
+            unpinned += 1;
+            unpinned <= max
+        });
+        self.entries = keep;
+        dropped
+    }
+
+    /// Remove every unpinned entry. Returns the removed entries.
+    pub fn clear_unpinned(&mut self) -> Vec<Entry> {
+        let (keep, removed) = std::mem::take(&mut self.entries).into_iter().partition(|e| e.pinned);
+        self.entries = keep;
+        removed
+    }
+
+    /// Flip an entry's pin. Returns the new state, or None if it's gone.
+    pub fn toggle_pin(&mut self, id: &str) -> Option<bool> {
+        let e = self.entries.iter_mut().find(|e| e.id == id)?;
+        e.pinned = !e.pinned;
+        Some(e.pinned)
     }
 }
 
@@ -373,7 +404,17 @@ mod tests {
     use crate::util::testing::TempDir;
 
     fn text(id: &str, hash: &str) -> Entry {
-        Entry { id: id.into(), created: 0, hash: hash.into(), kind: EntryKind::Text { text: id.into() } }
+        Entry {
+            id: id.into(),
+            created: 0,
+            hash: hash.into(),
+            pinned: false,
+            kind: EntryKind::Text { text: id.into() },
+        }
+    }
+
+    fn pinned(id: &str) -> Entry {
+        Entry { pinned: true, ..text(id, id) }
     }
 
     fn secret(id: &str) -> Secret {
@@ -428,6 +469,30 @@ mod tests {
         assert_eq!(h.remove("c").unwrap().id, "c");
         assert!(h.remove("c").is_none());
         assert_eq!(h.find("b").unwrap().id, "b");
+    }
+
+    #[test]
+    fn pins_survive_truncate_and_clear() {
+        let mut h = History {
+            entries: vec![text("a", "1"), pinned("p1"), text("b", "2"), text("c", "3"), pinned("p2")],
+        };
+        let dropped = h.truncate(2);
+        assert_eq!(dropped.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["c"]);
+        assert_eq!(h.entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["a", "p1", "b", "p2"]);
+
+        assert_eq!(h.toggle_pin("a"), Some(true));
+        assert_eq!(h.toggle_pin("p1"), Some(false));
+        assert_eq!(h.toggle_pin("nope"), None);
+
+        let removed = h.clear_unpinned();
+        assert_eq!(removed.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["p1", "b"]);
+        assert_eq!(h.entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["a", "p2"]);
+
+        // The flag is only written when set, and old files read as unpinned.
+        let json = serde_json::to_string(&History { entries: vec![text("x", "x"), pinned("y")] }).unwrap();
+        assert_eq!(json.matches("pinned").count(), 1);
+        let back: History = serde_json::from_str(&json).unwrap();
+        assert!(!back.entries[0].pinned && back.entries[1].pinned);
     }
 
     #[test]

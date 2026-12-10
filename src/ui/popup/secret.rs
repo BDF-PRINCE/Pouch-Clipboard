@@ -4,7 +4,15 @@ use super::*;
 
 impl Popup {
     pub(super) fn secret_tab(&mut self, ui: &mut Ui) {
-        self.section_header(ui, "Secret", Some(self.vault.secrets.len()));
+        if !self.vault.secrets.is_empty() {
+            self.list_search(ui, "Search secrets");
+        }
+        let rows = self.visible();
+        self.section_header(ui, "Secret", Some(rows.len()));
+        if !self.vault.secrets.is_empty() && rows.is_empty() {
+            self.empty_state(ui, Icon::Search, "No matches", "No secret has a title like that.");
+            return;
+        }
         if self.vault.secrets.is_empty() {
             self.empty_state(
                 ui,
@@ -20,8 +28,8 @@ impl Popup {
                 .inner_margin(Margin { left: PAD as i8, right: PAD as i8, top: 2, bottom: PAD as i8 })
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    for (i, s) in vault.secrets.iter().enumerate() {
-                        self.secret_card(ui, s, i);
+                    for (i, &idx) in rows.iter().enumerate() {
+                        self.secret_card(ui, &vault.secrets[idx], i);
                     }
                 });
         });
@@ -37,6 +45,9 @@ impl Popup {
         let (slot, resp) = ui.allocate_exact_size(vec2(width, 50.0 * m.size), sense);
         ui.add_space(GAP * m.size);
         let rect = Rect::from_min_size(slot.min, vec2(width, 50.0));
+        if selected {
+            self.selected_rect = Some(rect);
+        }
         if selected && self.scroll_to_selected {
             ui.scroll_to_rect(rect, None);
             self.scroll_to_selected = false;
@@ -45,8 +56,11 @@ impl Popup {
             return;
         }
         let id = resp.id;
-        let hover =
-            motion::hover(&ctx, id.with("hover"), !leaving && (resp.hovered() || resp.context_menu_opened()));
+        let hover = motion::hover(
+            &ctx,
+            id.with("hover"),
+            !leaving && (resp.hovered() || self.menu.as_ref().is_some_and(|m| m.target.id() == s.id)),
+        );
         let press = motion::hover(&ctx, id.with("press"), resp.is_pointer_button_down_on());
         let sel = motion::presence(&ctx, id.with("sel"), selected, motion::FAST);
 
@@ -114,19 +128,10 @@ impl Popup {
             return;
         }
 
-        let id = s.id.clone();
-        let pal2 = self.pal;
-        resp.context_menu(|ui| {
-            ui.set_min_width(200.0);
-            if menu_item(ui, &pal2, Icon::MoveToClipboard, "Move to clipboard", false) {
-                self.actions.push(Action::AskUnlock(id.clone(), UnlockMode::MoveToClipboard));
-                ui.close();
-            }
-            if menu_item(ui, &pal2, Icon::Trash, "Delete", true) {
-                self.actions.push(Action::AskDelete(id.clone()));
-                ui.close();
-            }
-        });
+        if resp.secondary_clicked() {
+            let at = ctx.pointer_interact_pos().unwrap_or(rect.center());
+            self.open_menu(&ctx, menu::MenuTarget::Secret { id: s.id.clone() }, at + vec2(2.0, 2.0));
+        }
         if resp.clicked() {
             self.actions.push(Action::AskUnlock(s.id.clone(), UnlockMode::Copy));
         }

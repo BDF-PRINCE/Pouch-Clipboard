@@ -5,6 +5,7 @@ mod chrome;
 mod clipboard;
 mod dialogs;
 mod emoji_tab;
+mod menu;
 mod secret;
 
 use std::collections::{HashMap, HashSet};
@@ -18,8 +19,8 @@ use std::time::{Duration, Instant};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Galley, Id, Key, Margin, Rect, Sense, Stroke,
-    StrokeKind, TextFormat, TextureHandle, Ui, Vec2,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Galley, Id, Key, Margin, Pos2, Rect, Sense,
+    Stroke, StrokeKind, TextFormat, TextureHandle, Ui, Vec2,
 };
 use zeroize::Zeroize;
 
@@ -39,6 +40,8 @@ const PAD: f32 = 12.0;
 const LEAVE_TIME: f32 = 0.24;
 /// Gap between cards.
 const GAP: f32 = 6.0;
+/// How long "Clear all" has to be held down.
+const HOLD_TIME: f32 = 1.0;
 
 pub fn run() -> eframe::Result {
     let pid = std::process::id();
@@ -88,6 +91,40 @@ fn remove_pid() {
 }
 
 // ---------------------------------------------------------------------------
+
+const TABS: [Tab; 3] = [Tab::Clipboard, Tab::Secret, Tab::Emoji];
+
+fn tab_index(t: Tab) -> usize {
+    TABS.iter().position(|x| *x == t).unwrap_or(0)
+}
+
+/// The tab `step` places after `t`, wrapping around (negative goes back).
+fn tab_after(t: Tab, step: i32) -> Tab {
+    let n = TABS.len() as i32;
+    TABS[(tab_index(t) as i32 + step).rem_euclid(n) as usize]
+}
+
+/// What a history entry is searched by.
+fn entry_haystack(e: &Entry) -> String {
+    match &e.kind {
+        EntryKind::Text { text } => text.to_lowercase(),
+        EntryKind::Image { mime, .. } => format!("image picture {}", mime.to_lowercase()),
+    }
+}
+
+/// Every (lowercase) term occurs somewhere in `hay`.
+fn matches_terms(hay: &str, terms: &[String]) -> bool {
+    let hay = hay.to_lowercase();
+    terms.iter().all(|t| hay.contains(t.as_str()))
+}
+
+struct VisibleCache {
+    tab: Tab,
+    query: String,
+    history: Rc<History>,
+    vault: Rc<Vault>,
+    rows: Rc<Vec<usize>>,
+}
 
 enum Thumb {
     Still(TextureHandle),
@@ -167,6 +204,7 @@ enum Action {
     CopyEntry(String),
     Remove(String),
     AskSeal(String),
+    TogglePin(String),
     ClearAll,
     AskUnlock(String, UnlockMode),
     AskDelete(String),
@@ -211,12 +249,47 @@ struct Popup {
     leaving: Vec<Leaving>,
     /// "Clear all" in progress: every card slides out, then the list clears.
     clearing: Option<Instant>,
+    /// The (unpinned) cards "Clear all" is sliding out.
+    clearing_ids: HashSet<String>,
+    /// How far "Clear all" has been held, 0 → 1 (drains when let go).
+    clear_hold: f32,
+    /// "Clear all" is being held: since when, and the level it started from.
+    clear_press: Option<(Instant, f32)>,
+    /// Last time "Clear all" was pressed: it reads "Hold to clear" for a bit.
+    clear_hint: Option<Instant>,
     /// Items that showed up while the popup was open: they grow in.
     appeared: HashMap<String, Instant>,
     /// When the current dialog opened (it scales in).
     dialog_at: Instant,
     /// Arrow keys moved the selection: bring it into view.
     scroll_to_selected: bool,
+
+    /// Search text of the Clipboard and Secret tabs.
+    clip_query: String,
+    secret_query: String,
+    /// The rows the current tab shows, rebuilt only when its list or search changes.
+    visible_cache: Option<VisibleCache>,
+    /// Tab presses (Shift+Tab: -1) waiting to switch tabs.
+    tab_step: i32,
+
+    /// The open right-click / "…" menu.
+    menu: Option<menu::Menu>,
+    /// The menu window has keyboard focus (clicking it moves focus there).
+    menu_focused: bool,
+    /// The popup itself had keyboard focus last frame.
+    popup_focused: bool,
+    /// A click landed on the popup while the menu window was open: close it.
+    menu_dismiss: bool,
+    /// Drop the release of that click too.
+    swallow_release: bool,
+    /// The menu opened or closed just now: focus may be moving between the
+    /// popup and the menu window, so don't close on a blip of lost focus.
+    focus_grace: Option<Instant>,
+    unfocused_since: Option<Instant>,
+    /// Where the selected card was last drawn (Shift+F10 opens its menu there).
+    selected_rect: Option<Rect>,
+    /// Running under Hyprland (checked the first time it matters).
+    hyprland: Option<bool>,
 
     emoji: EmojiRenderer,
     emoji_query: String,
@@ -282,9 +355,26 @@ impl Popup {
             tab_changed: None,
             leaving: Vec::new(),
             clearing: None,
+            clearing_ids: HashSet::new(),
+            clear_hold: 0.0,
+            clear_press: None,
+            clear_hint: None,
             appeared: HashMap::new(),
             dialog_at: Instant::now(),
             scroll_to_selected: false,
+            clip_query: String::new(),
+            secret_query: String::new(),
+            visible_cache: None,
+            tab_step: 0,
+            menu: None,
+            menu_focused: false,
+            popup_focused: false,
+            menu_dismiss: false,
+            swallow_release: false,
+            focus_grace: None,
+            unfocused_since: None,
+            selected_rect: None,
+            hyprland: None,
             emoji: EmojiRenderer::new(ctx),
             emoji_query: String::new(),
             emoji_recent: store::load_recent_emoji(),
@@ -380,12 +470,7 @@ impl Popup {
         if tab == self.tab {
             return;
         }
-        let order = |t: Tab| match t {
-            Tab::Clipboard => 0.0,
-            Tab::Secret => 1.0,
-            Tab::Emoji => 2.0,
-        };
-        let dir: f32 = if order(tab) > order(self.tab) { 1.0 } else { -1.0 };
+        let dir: f32 = if tab_index(tab) > tab_index(self.tab) { 1.0 } else { -1.0 };
         self.tab = tab;
         self.selected = None;
         self.skin_picker = false;
@@ -429,10 +514,11 @@ impl Popup {
             }
         }
         if let Some(at) = self.clearing {
-            let n = self.history.entries.len().min(12) as f32;
+            let n = self.clearing_ids.len().min(12) as f32;
             if motion::finished(at, LEAVE_TIME + n * 0.025) {
                 self.clearing = None;
-                match History::mutate(|h| std::mem::take(&mut h.entries)) {
+                self.clearing_ids.clear();
+                match History::mutate(|h| h.clear_unpinned()) {
                     Ok(removed) => removed.iter().for_each(|e| e.delete_files(false)),
                     Err(e) => self.toast(format!("Couldn't clear the history: {e}"), true),
                 }
@@ -441,6 +527,16 @@ impl Popup {
                 self.list_epoch = Instant::now();
             }
         }
+    }
+
+    /// Seconds until the next card removal or "Clear all" is due to be written.
+    fn leave_time_left(&self) -> Option<f32> {
+        let leaving = self.leaving.iter().map(|l| motion::dur(LEAVE_TIME) - l.at.elapsed().as_secs_f32());
+        let clearing = self.clearing.map(|at| {
+            let n = self.clearing_ids.len().min(12) as f32;
+            motion::dur(LEAVE_TIME + n * 0.025) - at.elapsed().as_secs_f32()
+        });
+        leaving.chain(clearing).reduce(f32::min)
     }
 
     /// Where card `i` (id `id`) is in its entrance / arrival / exit.
@@ -459,7 +555,7 @@ impl Popup {
         if let Some(l) = self.leaving.iter().find(|l| l.id == id) {
             leave = motion::ease_in_out_cubic(motion::since(ctx, l.at, 0.0, LEAVE_TIME));
         }
-        if let Some(at) = self.clearing {
+        if let Some(at) = self.clearing.filter(|_| self.clearing_ids.contains(id)) {
             let t = motion::ease_in_out_cubic(motion::since(ctx, at, i.min(12) as f32 * 0.025, LEAVE_TIME));
             leave = leave.max(t);
         }
@@ -467,18 +563,73 @@ impl Popup {
     }
 
     fn is_leaving(&self, id: &str) -> bool {
-        self.clearing.is_some() || self.leaving.iter().any(|l| l.id == id)
+        (self.clearing.is_some() && self.clearing_ids.contains(id)) || self.leaving.iter().any(|l| l.id == id)
     }
 
     fn clamp_selection(&mut self) {
-        let len = match self.tab {
-            Tab::Clipboard => self.history.entries.len(),
-            Tab::Secret => self.vault.secrets.len(),
-            Tab::Emoji => 0,
-        };
+        let len = self.visible().len();
         if self.selected.is_some_and(|s| s >= len) {
             self.selected = len.checked_sub(1);
         }
+    }
+
+    /// The search text of the current tab (Emoji has its own).
+    fn query(&self) -> &str {
+        match self.tab {
+            Tab::Clipboard => &self.clip_query,
+            Tab::Secret => &self.secret_query,
+            Tab::Emoji => &self.emoji_query,
+        }
+    }
+
+    fn query_mut(&mut self) -> &mut String {
+        match self.tab {
+            Tab::Clipboard => &mut self.clip_query,
+            Tab::Secret => &mut self.secret_query,
+            Tab::Emoji => &mut self.emoji_query,
+        }
+    }
+
+    /// Indices into the current tab's list (history entries or secrets) that
+    /// match the search, pinned entries first. Row `i` on screen is `visible()[i]`.
+    fn visible(&mut self) -> Rc<Vec<usize>> {
+        if let Some(c) = &self.visible_cache {
+            if c.tab == self.tab
+                && c.query == self.query()
+                && Rc::ptr_eq(&c.history, &self.history)
+                && Rc::ptr_eq(&c.vault, &self.vault)
+            {
+                return Rc::clone(&c.rows);
+            }
+        }
+        let terms: Vec<String> = self.query().split_whitespace().map(str::to_lowercase).collect();
+        let rows: Vec<usize> = match self.tab {
+            Tab::Clipboard => {
+                let hits: Vec<(usize, bool)> = self
+                    .history
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| terms.is_empty() || matches_terms(&entry_haystack(e), &terms))
+                    .map(|(i, e)| (i, e.pinned))
+                    .collect();
+                let pinned = hits.iter().filter(|h| h.1).map(|h| h.0);
+                pinned.chain(hits.iter().filter(|h| !h.1).map(|h| h.0)).collect()
+            }
+            Tab::Secret => (0..self.vault.secrets.len())
+                .filter(|&i| terms.is_empty() || matches_terms(&self.vault.secrets[i].title, &terms))
+                .collect(),
+            Tab::Emoji => Vec::new(),
+        };
+        let rows = Rc::new(rows);
+        self.visible_cache = Some(VisibleCache {
+            tab: self.tab,
+            query: self.query().to_string(),
+            history: Rc::clone(&self.history),
+            vault: Rc::clone(&self.vault),
+            rows: Rc::clone(&rows),
+        });
+        rows
     }
 
     /// Build the blurred snapshot / custom image background once the real
@@ -541,6 +692,40 @@ impl eframe::App for Popup {
         [0.0, 0.0, 0.0, 0.0]
     }
 
+    /// Tab / Shift+Tab switch tabs instead of moving keyboard focus (except
+    /// in a dialog, where they move between its fields).
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // With the menu in its own window, a click on the popup only closes
+        // the menu (as on Windows) instead of also hitting what's under it.
+        let menu_window = self.menu.as_ref().is_some_and(|m| m.window);
+        if menu_window || self.swallow_release {
+            raw.events.retain(|ev| match ev {
+                egui::Event::PointerButton { pressed: true, .. } if menu_window => {
+                    self.menu_dismiss = true;
+                    self.swallow_release = true;
+                    false
+                }
+                egui::Event::PointerButton { pressed: false, .. } if self.swallow_release => {
+                    self.swallow_release = false;
+                    false
+                }
+                _ => true,
+            });
+        }
+        if self.dialog.is_some() {
+            return;
+        }
+        raw.events.retain(|ev| match ev {
+            egui::Event::Key { key: Key::Tab, pressed, repeat, modifiers, .. } => {
+                if *pressed && !*repeat {
+                    self.tab_step += if modifiers.shift { -1 } else { 1 };
+                }
+                false
+            }
+            _ => true,
+        });
+    }
+
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(windows)]
         self.windows_setup(ctx, frame);
@@ -548,6 +733,10 @@ impl eframe::App for Popup {
         self.poll_files();
         self.poll_work(ctx);
         self.finish_leaving();
+        // Come back when the next removal is due, even if nothing else moves.
+        if let Some(left) = self.leave_time_left() {
+            ctx.request_repaint_after(Duration::from_secs_f32(left.max(0.0) + 0.01));
+        }
         while let Ok((id, img)) = self.thumb_rx.try_recv() {
             self.thumb_pending.remove(&id);
             if matches!(self.thumbs.get(&id), Some(Thumb::Gif(..))) {
@@ -584,17 +773,34 @@ impl eframe::App for Popup {
             self.thumbs.insert(id, thumb);
         }
 
-        // Close when the popup loses focus, like Win+V does.
+        if std::mem::take(&mut self.menu_dismiss) {
+            self.close_menu();
+        }
+
+        // Close when the popup loses focus, like Win+V does. Focus moving to
+        // the menu window doesn't count, and around opening / closing the
+        // menu a short blip of lost focus is tolerated.
         let focused = ctx.input(|i| i.viewport().focused);
+        self.popup_focused = focused == Some(true);
         if focused == Some(true) {
             self.had_focus = true;
         }
-        if self.settings.close_on_focus_loss
-            && self.had_focus
-            && focused == Some(false)
-            && self.work_rx.is_none()
-        {
-            self.close();
+        let lost = self.had_focus && focused == Some(false) && !self.menu_focused;
+        if !lost {
+            self.unfocused_since = None;
+        }
+        if self.settings.close_on_focus_loss && lost && self.work_rx.is_none() {
+            let grace =
+                self.menu.is_some() || self.focus_grace.is_some_and(|t| t.elapsed().as_secs_f32() < 0.6);
+            if grace {
+                let since = *self.unfocused_since.get_or_insert_with(Instant::now);
+                if since.elapsed().as_secs_f32() > 0.35 {
+                    self.close();
+                }
+                ctx.request_repaint_after(Duration::from_millis(60));
+            } else {
+                self.close();
+            }
         }
         // Keep "2m ago" honest without redrawing an idle popup constantly.
         if self.settings.show_timestamps {
@@ -638,6 +844,7 @@ impl eframe::App for Popup {
         });
 
         self.dialogs(&ctx);
+        self.show_menu(&ctx);
         self.paint_toast(ui, full);
 
         let actions = std::mem::take(&mut self.actions);
@@ -733,26 +940,40 @@ fn image_display_size(img: Vec2, max_w: f32) -> Vec2 {
     vec2((img.x * s).max(24.0), (img.y * s).max(24.0))
 }
 
-fn menu_item(ui: &mut Ui, pal: &Palette, icon: Icon, label: &str, danger: bool) -> bool {
-    let w = ui.available_width().max(180.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
-    let h = motion::hover(ui.ctx(), resp.id.with("hover"), resp.hovered());
-    if h > 0.0 {
-        ui.painter().rect_filled(rect, 4, pal.subtle_hover.gamma_multiply(h));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_cycles_both_ways() {
+        assert!(tab_after(Tab::Clipboard, 1) == Tab::Secret);
+        assert!(tab_after(Tab::Secret, 1) == Tab::Emoji);
+        assert!(tab_after(Tab::Emoji, 1) == Tab::Clipboard);
+        assert!(tab_after(Tab::Clipboard, -1) == Tab::Emoji);
+        assert!(tab_after(Tab::Emoji, 2) == Tab::Secret);
     }
-    let color = if danger { pal.danger } else { pal.text };
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(16.0, 16.0)),
-        icon,
-        color,
-    );
-    ui.painter().text(
-        pos2(rect.left() + 40.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        regular(14.0),
-        color,
-    );
-    resp.clicked()
+
+    #[test]
+    fn search_matches_every_term_case_insensitively() {
+        let terms = |q: &str| q.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+        assert!(matches_terms("Hello World", &terms("world hel")));
+        assert!(!matches_terms("Hello World", &terms("world bye")));
+        assert!(matches_terms("anything", &terms("  ")));
+        let img = Entry {
+            id: "i".into(),
+            created: 0,
+            hash: String::new(),
+            pinned: false,
+            kind: EntryKind::Image {
+                file: String::new(),
+                thumb: String::new(),
+                mime: "image/gif".into(),
+                width: 1,
+                height: 1,
+                bytes: 1,
+            },
+        };
+        assert!(matches_terms(&entry_haystack(&img), &terms("gif")));
+        assert!(matches_terms(&entry_haystack(&img), &terms("Image")));
+    }
 }

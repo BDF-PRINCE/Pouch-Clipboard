@@ -285,7 +285,7 @@ fn on_tray(ev: crate::tray::TrayEvent, state: &Shared) {
             handle(Request::OpenSettings, state);
         }
         TrayEvent::SetPaused(p) => util::lock(state).paused = p,
-        TrayEvent::ClearHistory => match History::mutate(|h| std::mem::take(&mut h.entries)) {
+        TrayEvent::ClearHistory => match History::mutate(|h| h.clear_unpinned()) {
             Ok(removed) => removed.iter().for_each(|e| e.delete_files(false)),
             Err(e) => eprintln!("pouch: couldn't clear the history: {e}"),
         },
@@ -407,7 +407,7 @@ fn ingest(state: &Shared, content: Content, settings: &Settings) {
             }
         }
     };
-    let entry = Entry { id, created: util::now_ms(), hash, kind };
+    let entry = Entry { id, created: util::now_ms(), hash, pinned: false, kind };
     let image_files = (entry.image_path(), entry.thumb_path());
     match History::mutate(|h| {
         h.entries.insert(0, entry);

@@ -5,12 +5,33 @@ use super::*;
 
 impl Popup {
     pub(super) fn clipboard_tab(&mut self, ui: &mut Ui) {
-        let header = self.section_header(ui, "Clipboard", Some(self.history.entries.len()));
-        if !self.history.entries.is_empty() && self.text_link(ui, header, "Clear all").clicked() {
+        let has_items = !self.history.entries.is_empty();
+        if has_items {
+            self.list_search(ui, "Search clipboard");
+        }
+        let rows = self.visible();
+        let header = self.section_header(ui, "Clipboard", Some(rows.len()));
+        // "Clear all" keeps pinned items, and isn't offered mid-search where
+        // it would look like it clears only the matches. It has to be held.
+        let clearable = self.history.entries.iter().any(|e| !e.pinned);
+        if clearable
+            && self.clip_query.is_empty()
+            && self.clearing.is_none()
+            && self.hold_to_clear(ui, header)
+        {
             self.actions.push(Action::ClearAll);
         }
 
-        if self.history.entries.is_empty() {
+        if has_items && rows.is_empty() {
+            self.empty_state(
+                ui,
+                Icon::Search,
+                "No matches",
+                "Nothing in your clipboard history matches that.",
+            );
+            return;
+        }
+        if !has_items {
             self.empty_state(
                 ui,
                 Icon::Clipboard,
@@ -31,8 +52,8 @@ impl Popup {
             frame.show(ui, |ui| {
                 // Cards add their own gap so it can fold away with them.
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for (i, e) in history.entries.iter().enumerate() {
-                    self.entry_card(ui, e, i);
+                for (i, &idx) in rows.iter().enumerate() {
+                    self.entry_card(ui, &history.entries[idx], i);
                 }
             });
         });
@@ -78,6 +99,9 @@ impl Popup {
         let (slot, resp) = ui.allocate_exact_size(vec2(width, height * m.size), sense);
         ui.add_space(GAP * m.size);
         let rect = Rect::from_min_size(slot.min, vec2(width, height));
+        if selected {
+            self.selected_rect = Some(rect);
+        }
         if selected && self.scroll_to_selected {
             ui.scroll_to_rect(rect, None);
             self.scroll_to_selected = false;
@@ -89,8 +113,7 @@ impl Popup {
         // "…" button (Windows shows it on hover) opens the same menu.
         let more_rect = Rect::from_min_size(pos2(rect.right() - 32.0, rect.top() + 8.0), vec2(26.0, 26.0));
         let more = ui.interact(more_rect, ui.scope_id().with(("more", &e.id)), sense);
-        let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&more))
-            || resp.context_menu_opened();
+        let menu_open = self.menu.as_ref().is_some_and(|m| m.target.id() == e.id);
 
         let id = resp.id;
         let hot = !leaving && (resp.hovered() || more.hovered() || menu_open);
@@ -157,6 +180,10 @@ impl Popup {
             }
 
             let more_a = if menu_open { 1.0 } else { hover };
+            // Pinned: a pin where the "…" button appears on hover.
+            if e.pinned && more_a < 1.0 {
+                icons::paint(&p, more_rect.shrink(6.0), Icon::Pin, pal.accent.gamma_multiply(1.0 - more_a));
+            }
             if more_a > 0.0 {
                 if more_hover > 0.0 {
                     p.rect_filled(more_rect, 4, pal.subtle_hover.gamma_multiply(more_hover));
@@ -168,28 +195,16 @@ impl Popup {
         if leaving {
             return;
         }
-        let id = e.id.clone();
-        egui::Popup::menu(&more).show(|ui| self.entry_menu(ui, &id));
-        resp.context_menu(|ui| self.entry_menu(ui, &id));
+        let target = menu::MenuTarget::Entry { id: e.id.clone(), pinned: e.pinned };
+        if more.clicked() {
+            self.open_menu(&ctx, target, more_rect.left_bottom() + vec2(0.0, 4.0));
+        } else if resp.secondary_clicked() {
+            let at = ctx.pointer_interact_pos().unwrap_or(rect.center());
+            self.open_menu(&ctx, target, at + vec2(2.0, 2.0));
+        }
 
         if resp.clicked() {
             self.actions.push(Action::CopyEntry(e.id.clone()));
-        }
-    }
-
-    pub(super) fn entry_menu(&mut self, ui: &mut Ui, id: &str) {
-        ui.set_min_width(190.0);
-        if menu_item(ui, &self.pal, Icon::Copy, "Copy", false) {
-            self.actions.push(Action::CopyEntry(id.to_string()));
-            ui.close();
-        }
-        if menu_item(ui, &self.pal, Icon::MoveToSecret, "Move to secret", false) {
-            self.actions.push(Action::AskSeal(id.to_string()));
-            ui.close();
-        }
-        if menu_item(ui, &self.pal, Icon::Trash, "Remove", false) {
-            self.actions.push(Action::Remove(id.to_string()));
-            ui.close();
         }
     }
 

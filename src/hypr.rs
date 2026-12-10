@@ -17,6 +17,8 @@ use crate::config::{BackgroundMode, BlurEngine, Settings};
 
 pub const POPUP_CLASS: &str = "pouch-popup";
 pub const SETTINGS_CLASS: &str = "pouch-settings";
+/// The popup's right-click menu, a window of its own.
+pub const MENU_CLASS: &str = "pouch-menu";
 
 pub fn available() -> bool {
     cfg!(unix)
@@ -54,6 +56,39 @@ pub fn eval(code: &str) -> Result<String, String> {
 fn json(args: &[&str]) -> Option<Value> {
     let out = Command::new("hyprctl").arg("-j").args(args).output().ok()?;
     serde_json::from_slice(&out.stdout).ok()
+}
+
+/// Top-left corner of the first window of this class, in layout coordinates.
+pub fn window_pos(class: &str) -> Option<(f64, f64)> {
+    let v = json(&["clients"])?;
+    let c = v.as_array()?.iter().find(|c| c["class"] == class)?;
+    Some((c["at"][0].as_f64()?, c["at"][1].as_f64()?))
+}
+
+/// The rule that places the next menu window at (x, y), w x h: floating,
+/// borderless, rounded, blurred like the popup when `blur`, and without
+/// taking keyboard focus from the popup when it appears.
+pub fn menu_rule(x: i64, y: i64, w: i64, h: i64, radius: i64, blur: bool) -> Result<(), String> {
+    eval(&format!(
+        r#"if _G.__pouch_rule_menu then pcall(function() _G.__pouch_rule_menu:set_enabled(false) end) end
+_G.__pouch_rule_menu = hl.window_rule({{
+  name = "pouch-menu",
+  match = {{ class = "^{class}$" }},
+  float = true,
+  pin = true,
+  move = "{x} {y}",
+  size = "{w} {h}",
+  border_size = 0,
+  no_shadow = true,
+  rounding = {radius},
+  no_blur = {no_blur},
+  no_anim = true,
+  no_initial_focus = true,
+}})"#,
+        class = MENU_CLASS,
+        no_blur = !blur,
+    ))
+    .map(|_| ())
 }
 
 pub fn cursor_pos() -> Option<(f64, f64)> {
@@ -265,6 +300,23 @@ pub fn send_shortcut(mods: &str, key: &str, window_address: &str) -> Result<(), 
         lua_str(&format!("address:{window_address}"))
     ))
     .map(|_| ())
+}
+
+/// Give the window of this class keyboard focus without moving the pointer.
+/// Focusing through the dispatcher warps the cursor to the window's middle
+/// (unless `cursor:no_warps` is set), so the cursor is put straight back, in
+/// the same call so no frame shows it in the middle.
+pub fn focus_class_keep_cursor(class: &str) {
+    let mut code =
+        format!("hl.dispatch(hl.dsp.focus({{ window = {} }}))", lua_str(&format!("class:^{class}$")));
+    if let Some((x, y)) = cursor_pos() {
+        code.push_str(&format!(
+            "\nhl.dispatch(hl.dsp.cursor.move({{ x = {}, y = {} }}))",
+            x.round() as i64,
+            y.round() as i64
+        ));
+    }
+    let _ = eval(&code);
 }
 
 pub fn focus_class(class: &str) {

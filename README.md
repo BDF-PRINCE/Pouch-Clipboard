@@ -6,8 +6,10 @@ A clipboard manager for Linux and Windows in the style of the Windows 11 <kbd>Wi
 Press <kbd>Super</kbd>+<kbd>V</kbd> to open a small panel at your cursor with three tabs:
 
 - **Clipboard**: your copy history, text (up to 32 MB per item) and images/GIFs. Click an item to paste it.
-  Right-click: *Copy*, *Move to secret*, *Remove*.
-- **Secret**: items locked with their own password. Only the title is shown. Click one and enter its password to copy it.
+  Search it by typing. Right-click: *Copy*, *Pin*, *Move to secret*, *Remove*.
+  Pinned items stay at the top and are kept by *Clear all* and the history limit.
+  *Clear all* has to be held down for a second (it fills up while you hold), so a stray click can't wipe your history.
+- **Secret**: items locked with their own password. Only the title is shown, and you can search by title. Click one and enter its password to copy it.
   Right-click: *Move to clipboard* (asks for the password) or *Delete* (asks you to confirm).
 - **Emoji**: an emoji picker with search, categories, skin tones and recently used.
 
@@ -128,10 +130,14 @@ pouch version      print the version
 | Key | Action |
 |---|---|
 | <kbd>↑</kbd> <kbd>↓</kbd> | move the selection |
-| <kbd>Enter</kbd> | paste / copy the selected item |
+| <kbd>Enter</kbd> | paste / copy the selected item (while searching: the first match) |
 | <kbd>Delete</kbd> | remove the selected item |
+| <kbd>Ctrl</kbd>+<kbd>P</kbd> | pin / unpin the selected item |
+| <kbd>Shift</kbd>+<kbd>F10</kbd> | open the selected item's menu |
+| type, or <kbd>Ctrl</kbd>+<kbd>F</kbd> | search the Clipboard / Secret tab |
+| <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> | next / previous tab (Clipboard → Secret → Emoji → Clipboard) |
 | <kbd>Ctrl</kbd>+<kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> | Clipboard / Secret / Emoji tab |
-| <kbd>Esc</kbd> | close |
+| <kbd>Esc</kbd> | clear the search, or close |
 
 ### Tray menu
 

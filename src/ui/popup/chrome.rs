@@ -5,6 +5,11 @@ use super::*;
 
 const TAB_W: f32 = 42.0;
 
+/// The search box of a list tab.
+pub(super) fn search_id(tab: Tab) -> Id {
+    Id::unique(("pouch-search", tab_index(tab)))
+}
+
 impl Popup {
     pub(super) fn paint_background(&self, ui: &Ui, rect: Rect) {
         let p = ui.painter();
@@ -54,11 +59,7 @@ impl Popup {
 
     /// Center x of the active tab button, relative to the popup's left edge.
     fn tab_x(&self) -> f32 {
-        let i = match self.tab {
-            Tab::Clipboard => 0.0,
-            Tab::Secret => 1.0,
-            Tab::Emoji => 2.0,
-        };
+        let i = tab_index(self.tab) as f32;
         // Bar inset + half a button, then one button + item spacing per tab.
         8.0 + TAB_W / 2.0 + i * (TAB_W + 8.0)
     }
@@ -135,8 +136,9 @@ impl Popup {
     }
 
     pub(super) fn keyboard(&mut self, ctx: &egui::Context) {
-        let (esc, up, down, enter, del, tabs) = ctx.input(|i| {
-            let ctrl = i.modifiers.ctrl;
+        let tab_step = std::mem::take(&mut self.tab_step);
+        let (esc, up, down, enter, del, find, pin, menu_key, typed, tabs) = ctx.input(|i| {
+            let ctrl = i.modifiers.command;
             let tabs = if ctrl && i.key_pressed(Key::Num1) {
                 Some(Tab::Clipboard)
             } else if ctrl && i.key_pressed(Key::Num2) {
@@ -146,22 +148,33 @@ impl Popup {
             } else {
                 None
             };
+            let typed = i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if !t.trim().is_empty()));
             (
                 i.key_pressed(Key::Escape),
                 i.key_pressed(Key::ArrowUp),
                 i.key_pressed(Key::ArrowDown),
                 i.key_pressed(Key::Enter),
                 i.key_pressed(Key::Delete),
+                ctrl && i.key_pressed(Key::F),
+                ctrl && i.key_pressed(Key::P),
+                i.modifiers.shift && i.key_pressed(Key::F10),
+                typed,
                 tabs,
             )
         });
         if esc {
-            if self.skin_picker {
+            if self.menu.is_some() {
+                self.close_menu();
+            } else if self.skin_picker {
                 self.skin_picker = false;
             } else if self.dialog.is_some() {
                 if !self.dialog_busy() {
                     self.dialog = None;
                 }
+            } else if !self.query().is_empty() {
+                // Esc clears the search first, then closes.
+                self.query_mut().clear();
+                self.selected = None;
             } else {
                 self.actions.push(Action::Close);
             }
@@ -172,12 +185,24 @@ impl Popup {
         }
         if let Some(t) = tabs {
             self.set_tab(t);
+        } else if tab_step != 0 {
+            self.set_tab(tab_after(self.tab, tab_step));
         }
-        let len = match self.tab {
-            Tab::Clipboard => self.history.entries.len(),
-            Tab::Secret => self.vault.secrets.len(),
-            Tab::Emoji => 0,
-        };
+
+        // Typing (or Ctrl+F) goes to the search box; the arrow keys go back
+        // to the list, so Delete and Enter act on the selected card.
+        let search = search_id(self.tab);
+        let searching = ctx.memory(|m| m.has_focus(search));
+        if self.tab != Tab::Emoji && !searching && (find || (typed && ctx.memory(|m| m.focused().is_none())))
+        {
+            ctx.memory_mut(|m| m.request_focus(search));
+        }
+        if (up || down) && searching {
+            ctx.memory_mut(|m| m.surrender_focus(search));
+        }
+
+        let rows = self.visible();
+        let len = rows.len();
         if len == 0 {
             return;
         }
@@ -190,28 +215,88 @@ impl Popup {
         if up || down {
             self.scroll_to_selected = true;
         }
-        if let Some(sel) = self.selected {
-            if enter {
-                match self.tab {
-                    Tab::Clipboard => {
-                        if let Some(e) = self.history.entries.get(sel) {
-                            self.actions.push(Action::CopyEntry(e.id.clone()));
-                        }
-                    }
-                    Tab::Secret => {
-                        if let Some(s) = self.vault.secrets.get(sel) {
-                            self.actions.push(Action::AskUnlock(s.id.clone(), UnlockMode::Copy));
-                        }
-                    }
-                    Tab::Emoji => {}
+        // Enter while searching picks the first match.
+        let target = self.selected.or(if enter && !self.query().is_empty() { Some(0) } else { None });
+        let Some(&idx) = target.and_then(|s| rows.get(s)) else { return };
+        // Shift+F10 opens the selected item's menu, as on Windows.
+        if menu_key && self.selected.is_some() {
+            let target = match self.tab {
+                Tab::Clipboard => {
+                    let e = &self.history.entries[idx];
+                    Some(menu::MenuTarget::Entry { id: e.id.clone(), pinned: e.pinned })
                 }
-            }
-            if del && self.tab == Tab::Clipboard {
-                if let Some(e) = self.history.entries.get(sel) {
-                    self.actions.push(Action::Remove(e.id.clone()));
-                }
+                Tab::Secret => Some(menu::MenuTarget::Secret { id: self.vault.secrets[idx].id.clone() }),
+                Tab::Emoji => None,
+            };
+            if let (Some(t), Some(r)) = (target, self.selected_rect) {
+                self.open_menu(ctx, t, r.left_top() + vec2(40.0, 28.0));
+                return;
             }
         }
+        match self.tab {
+            Tab::Clipboard => {
+                let id = self.history.entries[idx].id.clone();
+                if enter {
+                    self.actions.push(Action::CopyEntry(id));
+                } else if pin && self.selected.is_some() {
+                    self.actions.push(Action::TogglePin(id));
+                } else if del && !searching && self.selected.is_some() {
+                    self.actions.push(Action::Remove(id));
+                }
+            }
+            Tab::Secret => {
+                if enter {
+                    let id = self.vault.secrets[idx].id.clone();
+                    self.actions.push(Action::AskUnlock(id, UnlockMode::Copy));
+                }
+            }
+            Tab::Emoji => {}
+        }
+    }
+
+    /// The search row of the Clipboard and Secret tabs. Returns true when
+    /// the search text changed.
+    pub(super) fn list_search(&mut self, ui: &mut Ui, hint: &str) -> bool {
+        let pal = self.pal;
+        let fs = self.settings.font_scale;
+        let id = search_id(self.tab);
+        let rect = Rect::from_min_size(
+            ui.cursor().min + vec2(PAD, 2.0),
+            vec2(ui.available_width() - PAD * 2.0, 34.0),
+        );
+        let has_text = !self.query().is_empty();
+        let mut search_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        let te = egui::TextEdit::singleline(self.query_mut())
+            .id(id)
+            .hint_text(hint)
+            .desired_width(rect.width())
+            .margin(Margin { left: 32, right: if has_text { 32 } else { 8 }, top: 7, bottom: 7 })
+            .font(regular(14.0 * fs));
+        let mut changed = search_ui.add(te).changed();
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), vec2(15.0, 15.0)),
+            Icon::Search,
+            pal.text2,
+        );
+        if has_text {
+            let x = Rect::from_center_size(pos2(rect.right() - 17.0, rect.center().y), vec2(24.0, 24.0));
+            let resp = ui.interact(x, id.with("clear"), Sense::click());
+            let h = motion::hover(ui.ctx(), resp.id.with("hover"), resp.hovered());
+            if h > 0.0 {
+                ui.painter().rect_filled(x, 4, pal.subtle_hover.gamma_multiply(h));
+            }
+            icons::paint(ui.painter(), x.shrink(7.0), Icon::Close, pal.text2);
+            if resp.on_hover_text("Clear search (Esc)").clicked() {
+                self.query_mut().clear();
+                changed = true;
+            }
+        }
+        ui.advance_cursor_after_rect(rect.expand2(vec2(0.0, 4.0)));
+        if changed {
+            self.selected = None;
+        }
+        changed
     }
 
     pub(super) fn section_header(&self, ui: &mut Ui, title: &str, count: Option<usize>) -> Rect {
@@ -243,19 +328,116 @@ impl Popup {
         rect
     }
 
-    pub(super) fn text_link(&self, ui: &mut Ui, rect: Rect, label: &str) -> egui::Response {
-        let p = ui.painter();
-        let g = p.layout_no_wrap(label.to_string(), regular(13.0 * self.settings.font_scale), self.pal.text);
+    /// "Clear all", which has to be held down for [`HOLD_TIME`]: water fills
+    /// it from the left while it's held and drains back when let go. Returns
+    /// true once it's full.
+    pub(super) fn hold_to_clear(&mut self, ui: &mut Ui, header: Rect) -> bool {
+        let ctx = ui.ctx().clone();
+        let pal = self.pal;
+        let hint_left = self.clear_hint.map(|at| 1.6 - at.elapsed().as_secs_f32()).unwrap_or(0.0);
+        let hinting = self.clear_hold > 0.0 || hint_left > 0.0;
+        let label = if hinting { "Hold to clear" } else { "Clear all" };
+        let g = ui.painter().layout_no_wrap(label.into(), regular(13.0 * self.settings.font_scale), pal.text);
         let r = Rect::from_min_size(
-            pos2(rect.right() - PAD - g.size().x - 16.0, rect.center().y - 14.0),
+            pos2(header.right() - PAD - g.size().x - 16.0, header.center().y - 14.0),
             vec2(g.size().x + 16.0, 28.0),
         );
-        let resp = ui.interact(r, ui.scope_id().with(label), Sense::click());
-        let h = motion::hover(ui.ctx(), resp.id.with("hover"), resp.hovered());
-        if h > 0.0 {
-            ui.painter().rect_filled(r, 4, self.pal.subtle_hover.gamma_multiply(h));
+        let resp = ui.interact(r, ui.scope_id().with("clear-all"), Sense::click());
+        // Tracked from the raw pointer, not egui's click/drag guess (which
+        // gives up on a press that doesn't move for a while): pressed on the
+        // button, still down, still over it. Sliding off counts as letting go.
+        let (pressed, down, pos) =
+            ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos()));
+        let over = pos.is_some_and(|p| r.contains(p));
+        if pressed && resp.contains_pointer() && self.clear_press.is_none() {
+            self.clear_press = Some((Instant::now(), self.clear_hold));
         }
-        ui.painter().galley(r.center() - g.size() / 2.0, g, self.pal.text);
-        resp
+        if !down || !over {
+            self.clear_press = None;
+        }
+        let holding = self.clear_press.is_some();
+        let dt = ctx.input(|i| i.stable_dt).min(1.0 / 30.0);
+        self.clear_hold = match self.clear_press {
+            // Measured in real time, so it's always exactly HOLD_TIME.
+            Some((at, from)) => {
+                self.clear_hint = Some(Instant::now());
+                (from + at.elapsed().as_secs_f32() / HOLD_TIME).min(1.0)
+            }
+            None if motion::enabled() => (self.clear_hold - dt / 0.35).max(0.0),
+            None => 0.0,
+        };
+
+        let p = ui.painter();
+        let h = motion::hover(&ctx, resp.id.with("hover"), resp.hovered());
+        let track = motion::presence(&ctx, resp.id.with("track"), hinting, motion::FAST);
+        let bg = mix(pal.subtle_hover.gamma_multiply(h), with_alpha(pal.accent, 0.10), track);
+        p.rect_filled(r, 4, bg);
+        let t = self.started.elapsed().as_secs_f32();
+        paint_water(p, r, 4.0, self.clear_hold, t, pal.accent);
+        if track > 0.0 {
+            p.rect_stroke(r, 4, Stroke::new(1.0, with_alpha(pal.accent, 0.45 * track)), StrokeKind::Inside);
+        }
+        p.galley(r.center() - g.size() / 2.0, g, pal.text);
+
+        if holding || self.clear_hold > 0.0 {
+            ctx.request_repaint();
+        } else if hint_left > 0.0 {
+            ctx.request_repaint_after(Duration::from_secs_f32(hint_left));
+        } else {
+            self.clear_hint = None;
+        }
+        if holding && self.clear_hold >= 1.0 {
+            self.clear_press = None;
+            self.clear_hold = 0.0;
+            self.clear_hint = None;
+            return true;
+        }
+        false
+    }
+}
+
+/// Liquid filling `rect` from the left up to `level` (0 → 1): a rippling
+/// front with a lighter wave just ahead of it, clipped to the rounded corners.
+fn paint_water(p: &egui::Painter, rect: Rect, radius: f32, level: f32, time: f32, color: Color32) {
+    if level <= 0.0 {
+        return;
+    }
+    const ROWS: u32 = 18;
+    let front = rect.left() + rect.width() * level;
+    // Calm when nearly empty or full, choppiest in between.
+    let amp = 2.6 * (level * (1.0 - level) * 4.0).clamp(0.3, 1.0);
+    // How far a rounded corner cuts into row `y`.
+    let inset = |y: f32| {
+        let d = (y - rect.top()).min(rect.bottom() - y);
+        if d >= radius {
+            0.0
+        } else {
+            radius - (radius * radius - (radius - d).powi(2)).max(0.0).sqrt()
+        }
+    };
+    let deep = with_alpha(color, 0.55);
+    let light = with_alpha(mix(color, Color32::WHITE, 0.35), 0.75);
+    // (strength, speed, phase, lead): the back wave runs a little ahead.
+    for (strength, speed, phase, lead) in [(0.45, 4.4, 1.9, 3.0), (1.0, 3.0, 0.0, 0.0)] {
+        let mut mesh = egui::Mesh::default();
+        for i in 0..=ROWS {
+            let f = i as f32 / ROWS as f32;
+            let y = rect.top() + rect.height() * f;
+            let k = f * std::f32::consts::TAU;
+            let wave =
+                amp * (0.7 * (k + time * speed + phase).sin() + 0.3 * (2.0 * k - time * speed * 0.6).sin());
+            let ins = inset(y);
+            let l = rect.left() + ins;
+            let r =
+                (front + lead * level.min(1.0 - level).max(0.0) * 2.0 + wave).clamp(l, rect.right() - ins);
+            mesh.colored_vertex(pos2(l, y), deep.gamma_multiply(strength));
+            mesh.colored_vertex(pos2(r, y), light.gamma_multiply(strength));
+        }
+        for i in 0..ROWS {
+            let a = i * 2;
+            mesh.add_triangle(a, a + 1, a + 2);
+            mesh.add_triangle(a + 1, a + 3, a + 2);
+        }
+        p.add(mesh);
     }
 }

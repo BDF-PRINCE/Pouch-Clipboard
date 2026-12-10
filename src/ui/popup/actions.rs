@@ -40,8 +40,25 @@ impl Popup {
             }
             // The card folds away first; `finish_leaving` removes the item.
             Action::Remove(id) => self.leave(id, LeaveOp::RemoveEntry),
+            Action::TogglePin(id) => match History::mutate(|h| h.toggle_pin(&id)) {
+                Ok(Some(pinned)) => {
+                    self.toast(if pinned { "Pinned" } else { "Unpinned" }, false);
+                    self.reload_history();
+                    // Keep the same entry selected now that it moved.
+                    if let Some(sel) = self.selected {
+                        let rows = self.visible();
+                        self.selected =
+                            rows.iter().position(|&i| self.history.entries[i].id == id).or(Some(sel));
+                        self.scroll_to_selected = true;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => self.toast(format!("Couldn't pin it: {e}"), true),
+            },
             Action::ClearAll => {
                 if self.clearing.is_none() {
+                    self.clearing_ids =
+                        self.history.entries.iter().filter(|e| !e.pinned).map(|e| e.id.clone()).collect();
                     self.clearing = Some(Instant::now());
                     self.selected = None;
                     if !motion::enabled() {

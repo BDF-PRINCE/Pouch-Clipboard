@@ -86,14 +86,14 @@ impl SettingsApp {
             ui,
             Some(Icon::Trash),
             "Clear clipboard history",
-            &format!("{n} items. Secrets are not affected."),
+            &format!("{n} items. Pinned items and secrets are kept."),
             |ui| {
                 clicked = danger_button(ui, if confirm { "Click again to clear" } else { "Clear" }).clicked();
             },
         );
         if clicked {
             if confirm {
-                let msg = match History::mutate(|h| std::mem::take(&mut h.entries)) {
+                let msg = match History::mutate(|h| h.clear_unpinned()) {
                     Ok(removed) => {
                         removed.iter().for_each(|e| e.delete_files(false));
                         "Clipboard history cleared".to_string()

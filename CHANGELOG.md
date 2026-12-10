@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Search in the Clipboard and Secret tabs: start typing (or press Ctrl+F) to
+  filter. Every word must match; images match "image", "png", "gif" and so on,
+  secrets match by title. Enter picks the first match, Esc clears the search.
+- Pin clipboard items (right-click → Pin, or Ctrl+P on the selected item).
+  Pinned items sit at the top with a pin icon and are kept by "Clear all",
+  "Clear history" and the history limit.
+- Tab / Shift+Tab cycle through the tabs: Clipboard → Secret → Emoji.
+
+### Changed
+- "Clear all" in the popup has to be held for a second. Pressing it shows
+  "Hold to clear" and water fills the button from left to right; let go early
+  and it drains back without clearing anything.
+- The right-click / "…" menu is redrawn: compact rows with shortcut hints and
+  a divider above the red Remove / Delete. On Hyprland it's a small window of
+  its own, so it can reach past the popup's edges, with the same background as
+  the popup (live blur, blurred snapshot or solid). Shift+F10 opens it for the
+  selected item.
+
 ## 0.2.0: Make it pretty
 
 ### Added
